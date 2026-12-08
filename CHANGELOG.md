@@ -2,7 +2,7 @@
 
 ## 0.7.0
 
-Hardening after a security audit of 0.6.1 (see `TODO.md`).
+Hardening after a security audit of 0.6.1 (pull request #1).
 
 - The service runs Python with `-P`: a module in the home folder (the unit's working folder) can no longer replace one that rc-shepherd imports. `doctor` reports a unit written without it: run `rc-shepherd service install` again to update it.
 - `extra_args` accept only flags that cannot change permissions or what sessions load (`--verbose`, `--debug`, `--debug-file`, `--remote-control-session-name-prefix`, `--[no-]create-session-in-dir`); any other flag, such as `--permission-mode` or `--settings`, needs `allow_bypass = true`.
