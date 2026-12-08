@@ -19,8 +19,8 @@ TYPE_DELAY, OUTPUT_DELAY, HOLD = 0.045, 0.18, 4.0
 # ("cmd", text): a typed command; ("out", text, [(start, end, color)]): an output line;
 # ("pause", seconds).
 SCRIPT = [
-    ("cmd", "pipx install rc-shepherd"),
-    ("out", "  installed package rc-shepherd 0.6.1, installed using Python 3.12", []),
+    ("cmd", "sh rc-shepherd/install.sh --no-service"),
+    ("out", "installed rc-shepherd 0.7.0: ~/.local/bin/rc-shepherd", []),
     ("pause", 0.6),
     ("cmd", "rc-shepherd service install"),
     ("out", "wrote ~/.config/systemd/user/rc-shepherd.service", []),
@@ -98,7 +98,7 @@ def render():
     width = int(PAD * 2 + CHAR_WIDTH * COLUMNS)
     height = int(TOP + len(events) * LINE_HEIGHT + PAD)
     font = 'ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace'
-    label = "rc-shepherd demo: install with pipx, install the service, list projects, show status"
+    label = "rc-shepherd demo: install from a clone, install the service, list projects, show status"
     still = "@media (prefers-reduced-motion: reduce){*{animation:none!important;opacity:1!important}" \
             "clipPath rect{width:100%!important}}"
     lights = "".join(f'<circle cx="{x}" cy="16" r="6" fill="#3a404b"/>' for x in (20, 40, 60))

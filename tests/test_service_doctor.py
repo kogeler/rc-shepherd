@@ -1,7 +1,9 @@
 import io
 import json
+import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +18,7 @@ LINGER = ("loginctl", "show-user")
 def test_render_unit_quotes_and_config():
     unit = service.render_unit('/opt/py "3"/python', "/a b:/usr/bin", Path("/c/k.toml"))
     assert 'Environment="PATH=/a b:/usr/bin"' in unit
-    assert 'ExecStart="/opt/py \\"3\\"/python" "-m" "rc_shepherd" "--config" "/c/k.toml" "run"' in unit
+    assert 'ExecStart="/opt/py \\"3\\"/python" "-P" "-m" "rc_shepherd" "--config" "/c/k.toml" "run"' in unit
     assert "RestartPreventExitStatus=78" in unit and "KillMode=mixed" in unit
     assert '"--config"' not in service.render_unit("/py", "/bin")
     # systemd would expand %h and $HOME: both must reach the program as written.
@@ -111,6 +113,72 @@ def test_unit_path_respects_xdg():
     assert service.unit_path({"HOME": "/h"}) == Path("/h/.config/systemd/user/rc-shepherd.service")
 
 
+def test_unit_path_env_reads_back_what_render_unit_wrote():
+    odd = '/a "q"\\b/100%h/$HOME:/usr/bin'
+    assert service.unit_path_env(service.render_unit("/py", odd)) == odd
+    assert service.unit_path_env("[Service]\nEnvironment=PYTHONUNBUFFERED=1\n") is None
+
+
+def test_own_group(monkeypatch):
+    user = SimpleNamespace(pw_name="me", pw_gid=500)
+    groups = {500: SimpleNamespace(gr_name="me", gr_gid=500, gr_mem=[])}
+    monkeypatch.setattr(service.pwd, "getpwuid", lambda uid: user)
+    monkeypatch.setattr(service.grp, "getgrgid", lambda gid: groups[gid])
+    assert service.own_group(1000) == 500
+    groups[500].gr_mem = ["me", "other"]  # shared with someone else
+    assert service.own_group(1000) is None
+    groups[500] = SimpleNamespace(gr_name="users", gr_gid=500, gr_mem=[])  # a common group
+    assert service.own_group(1000) is None
+    user.pw_gid = 404  # a group missing from the group database
+    assert service.own_group(1000) is None
+
+
+def test_path_problems(tmp_path):
+    uid, gid = os.getuid(), os.getgid()
+    safe = tmp_path / "safe"
+    safe.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    team = tmp_path / "team"
+    team.mkdir()
+    team.chmod(0o775)
+    sticky = tmp_path / "sticky"
+    (sticky / "mine").mkdir(parents=True)
+    sticky.chmod(0o1777)
+    link = tmp_path / "link"
+    link.symlink_to(shared)
+    (tmp_path / "safe-link").symlink_to(safe)
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    ok = [safe, safe / "missing" / "bin", sticky / "mine", tmp_path / "safe-link", tmp_path / "loop",
+          "/usr/bin", "/bin"]
+    assert service.path_problems(":".join(map(str, ok)), uid, gid) == []
+    assert service.path_problems(f"{team}:{safe}", uid, gid) == []  # writable by the user's own group only
+    assert service.path_problems(f"{team}", uid, -1) == [f"{team} is writable by other users"]
+    bad = f"/usr/bin::.:bin:~/bin:{shared}:{link}:{sticky}:{sticky}/new/bin:/bin:."
+    assert service.path_problems(bad, uid, gid) == [
+        "an empty entry looks programs up in the current folder",
+        ". is relative: programs are looked up from the current folder",
+        "bin is relative: programs are looked up from the current folder",
+        "~/bin is relative: programs are looked up from the current folder",  # systemd does not expand ~
+        f"{shared} is writable by other users",
+        f"{link}: {shared} is writable by other users",
+        f"{sticky} is writable by other users",  # anyone may create files in /tmp: sticky or not
+        f"{sticky}/new/bin: {sticky} is writable by other users",
+    ]
+    if uid != 0:  # root owns nothing that "belongs to another user"
+        assert service.path_problems(str(safe), uid + 1, gid) == [f"{safe} belongs to another user (uid {uid})"]
+    assert service.path_problems("/usr/bin") == []  # the user's own uid and group by default
+
+
+def test_install_warns_about_an_unsafe_path(env, inside, tmp_path):
+    out = io.StringIO()
+    run = FakeRun({LINGER: (0, "yes")})
+    assert service.install(env, out, run=run, python="/py", path_env="/usr/bin:.", start=False, cgroup_file=inside) == 0
+    assert "warning: PATH: . is relative: programs are looked up from the current folder; " \
+           "set a safe one with --path" in out.getvalue()
+
+
 # -- doctor ---------------------------------------------------------------------
 def healthy_run(overrides=None):
     answers = {
@@ -131,6 +199,8 @@ def test_doctor_healthy(load, env, projects, tmp_path):
     projects.add("app")
     cfg = load("")
     (tmp_path / "meminfo").write_text("MemAvailable: 99999999 kB\n")
+    service.unit_path(env).parent.mkdir(parents=True)
+    service.unit_path(env).write_text(service.render_unit("/py", "/bin"))
     results = doctor.checks(cfg, env, run=healthy_run(), which=lambda b: "/bin/claude", proc_root=tmp_path)
     assert all(lvl == "ok" for lvl, _ in results)
     out = io.StringIO()
@@ -148,17 +218,28 @@ def test_doctor_problems(load, env, projects, home, tmp_path):
     proc.mkdir()
     (proc / "meminfo").write_text("MemAvailable: 1 kB\n")
     fake_proc(proc, 42, ["claude", "rc"], str(app), 1)
+    service.unit_path(env).parent.mkdir(parents=True)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    unit = service.render_unit("/py", f"/bin:{shared}").replace('"-P" ', "")  # an older unit, with an unsafe PATH
+    service.unit_path(env).write_text(unit)
     cfg = load(f"""
 [[project]]
 path = "~/projects/app"
 permission_mode = "bypassPermissions"
 allow_bypass = true
 settings = "{inside}"
+extra_args = ["--verbose", "--name with space"]
+env = {{ TOKEN = "s3cret", PATH = "/usr/bin:{shared}" }}
 [[project]]
 path = "~/projects/ghost"
 [[project]]
 path = "~/projects/off"
 enabled = false
+[supervisor]
+claude_bin = "/opt/claude"
+on_failure = "notify {{name}}"
 """)
     run = healthy_run({
         ("/bin/claude", "auth", "status"): (1, "not json"),
@@ -173,9 +254,20 @@ enabled = false
                    "(untrusted: run `claude` there once)"] == "warning"
     assert not any("off" in m and "declared" in m for m in results)
     assert results["app: bypassPermissions is enabled (allow_bypass = true)"] == "warning"
+    assert results[f"app: settings file {inside} applies to every session (hooks, permissions)"] == "warning"
     assert results[f"app: settings file is inside {app}, sessions can edit it"] == "warning"
+    assert results["app: extra_args passed to claude: --verbose '--name with space'"] == "warning"
+    assert results["app: env sets PATH, TOKEN for the server and its sessions"] == "warning"
+    assert results[f"app: env PATH: {shared} is writable by other users"] == "warning"
+    assert not any("s3cret" in m for m in results)
+    assert results["claude_bin is /opt/claude: make sure it is Claude Code"] == "warning"
+    assert results["on_failure runs a command, outside Claude's permission checks: notify {name}"] == "warning"
     assert results[f"app: settings file is writable by other users: {inside}"] == "warning"
     assert results["app: served by a Remote Control outside the service (pid 42)"] == "ok"
+    assert results["the service unit lets Python import modules from your home folder: "
+                   "rewrite it with rc-shepherd service install"] == "warning"
+    assert results[f"service PATH: {shared} is writable by other users: "
+                   "rc-shepherd service install --path to fix"] == "warning"
     assert any(m.startswith("memory:") and lvl == "warning" for m, lvl in results.items())
     assert doctor.report(list((lvl, m) for m, lvl in results.items()), io.StringIO()) == 1
 
@@ -233,7 +325,9 @@ def test_doctor_safe_settings_file(load, env, projects, tmp_path):
     cfg = load(f'[defaults]\nsettings = "{settings}"\n')
     (tmp_path / "meminfo").write_text("MemAvailable: 99999999 kB\n")
     results = doctor.checks(cfg, env, run=healthy_run(), which=lambda b: "/bin/claude", proc_root=tmp_path)
-    assert not any("settings file" in m for _, m in results)
+    # Only the reminder that the file applies, once per project: no other settings warning.
+    assert [m for _, m in results if "settings file" in m] == [
+        f"{name}: settings file {settings} applies to every session (hooks, permissions)" for name in ("api", "app")]
 
 
 def test_purge_removes_existing_folders(tmp_path):

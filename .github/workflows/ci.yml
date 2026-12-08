@@ -4,11 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
 
 permissions:
   contents: read
 
+# Python packages come from requirements/*.txt only: exact versions, checked by hash.
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -21,7 +21,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e '.[dev]'
+      - run: |
+          pip install --require-hashes --only-binary :all: -r requirements/dev.txt
+          pip install --no-build-isolation --no-deps -e .
       - run: ruff check src tests
       - run: coverage run -m pytest
         env:
@@ -37,7 +39,9 @@ jobs:
           python-version: "3.13"
       - run: shellcheck --shell=sh install.sh
       - run: sudo apt-get update -q && sudo apt-get install -y -q kcov dash
-      - run: pip install pytest uv -e .
+      - run: |
+          pip install --require-hashes --only-binary :all: -r requirements/ci.txt
+          pip install --no-build-isolation --no-deps -e .
       # Every install.sh run happens under kcov; a second pass runs the same tests under dash.
       - run: mkdir -p coverage && python -m pytest tests/test_install_script.py
         env:
@@ -76,4 +80,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install pip-audit && pip install -e '.[dev]' && pip-audit --skip-editable
+      - run: |
+          pip install --require-hashes --only-binary :all: -r requirements/ci.txt
+          pip install --no-build-isolation --no-deps -e .
+          pip-audit --skip-editable

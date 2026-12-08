@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import grp
+import os
+import pwd
+import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -21,13 +26,80 @@ def _quote(value: str, command: bool = False) -> str:
     return '"' + (value.replace("$", "$$") if command else value) + '"'
 
 
+def _unquote(value: str) -> str:
+    """The inside of a value written by _quote (without the command escaping)."""
+    return re.sub(r'\\(.)|%%', lambda m: m.group(1) or "%", value)
+
+
+def unit_path_env(unit: str) -> str | None:
+    """The PATH set by a unit that render_unit wrote, or None."""
+    for line in unit.splitlines():
+        if line.startswith('Environment="PATH=') and line.endswith('"'):
+            return _unquote(line[len('Environment="PATH='):-1])
+    return None
+
+
+def own_group(uid: int) -> int | None:
+    """The user's private group: named after the user and listing no other member (None when there is none)."""
+    try:
+        user = pwd.getpwuid(uid)
+        group = grp.getgrgid(user.pw_gid)
+    except KeyError:
+        return None
+    return group.gr_gid if group.gr_name == user.pw_name and set(group.gr_mem) <= {user.pw_name} else None
+
+
+def _unsafe_folder(path: Path, uid: int, gid: int | None) -> tuple[Path, str] | None:
+    """The folder through which someone other than root or the user could put a program in `path`, and why."""
+    below = False  # whether the folder checked holds an existing one on the way to `path`
+    for folder in (path, *path.parents):
+        try:
+            st = os.lstat(folder)
+        except OSError:
+            continue  # missing: whoever can write the first existing folder above can create it
+        if st.st_uid not in (0, uid):
+            return folder, f"belongs to another user (uid {st.st_uid})"
+        if stat.S_ISLNK(st.st_mode):  # its target is checked through realpath(); replacing it takes the parent
+            below = True
+            continue
+        open_to_others = st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid != gid)
+        # A sticky folder (/tmp) lets others create entries, but not rename the ones below that are ours.
+        if open_to_others and not (below and st.st_mode & stat.S_ISVTX):
+            return folder, "is writable by other users"
+        below = True
+    return None
+
+
+def path_problems(path_env: str, uid: int | None = None, gid: int | None = None) -> list[str]:
+    """PATH entries through which someone else could choose the programs that servers and sessions run."""
+    uid = os.getuid() if uid is None else uid
+    gid = own_group(uid) if gid is None else gid
+    problems = []
+    for entry in dict.fromkeys(path_env.split(":")):
+        if not entry:
+            problems.append("an empty entry looks programs up in the current folder")
+        elif not entry.startswith("/"):
+            problems.append(f"{entry} is relative: programs are looked up from the current folder")
+        else:
+            # The folder as written, then the one it leads to through symbolic links (realpath: no error on loops).
+            real = Path(os.path.realpath(entry))
+            found = (_unsafe_folder(f, uid, gid) for f in dict.fromkeys((Path(entry), real)))
+            unsafe = next((u for u in found if u), None)
+            if unsafe:
+                folder, why = unsafe
+                problems.append(f"{entry} {why}" if folder == Path(entry) else f"{entry}: {folder} {why}")
+    return problems
+
+
 def unit_path(env: dict[str, str]) -> Path:
     base = env.get("XDG_CONFIG_HOME") or str(Path(env["HOME"]) / ".config")
     return Path(base) / "systemd" / "user" / UNIT_NAME
 
 
 def render_unit(python: str, path_env: str, config: Path | None = None) -> str:
-    exec_start = [python, "-m", "rc_shepherd"]
+    # -P: with -m, Python would put the working folder (%h) first in sys.path, so a stray
+    # ~/json.py or ~/rc_shepherd/ would be imported into the supervisor.
+    exec_start = [python, "-P", "-m", "rc_shepherd"]
     if config is not None:
         exec_start += ["--config", str(config)]
     exec_start.append("run")
@@ -75,8 +147,11 @@ def install(env: dict[str, str], out, run=subprocess.run, python: str = sys.exec
             cgroup_file: Path = Path("/proc/self/cgroup")) -> int:
     target = unit_path(env)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_unit(python, path_env or env.get("PATH", "/usr/bin:/bin"), config), encoding="utf-8")
+    path_env = path_env or env.get("PATH", "/usr/bin:/bin")
+    target.write_text(render_unit(python, path_env, config), encoding="utf-8")
     print(f"wrote {target}", file=out)
+    for problem in path_problems(path_env):
+        print(f"warning: PATH: {problem}; set a safe one with --path", file=out)
     if _systemctl(run, "daemon-reload"):
         print("systemctl daemon-reload failed", file=out)
         return 1

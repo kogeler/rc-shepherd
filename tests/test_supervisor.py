@@ -98,9 +98,10 @@ def test_step_starts_server_with_env_and_writes_state(make_sup, home, fake_claud
     assert call["cwd"] == str(home / "projects" / "alpha") and call["extra"] == "yes"
     assert call["argv"][:3] == ["remote-control", "--spawn", "same-dir"]
     assert wait_for(lambda: "· Ready · demo" in s.rec.messages("alpha"))
-    state = json.loads(s.cfg.paths.state_file.read_text())
-    entry = state["projects"][0]
+    text = s.cfg.paths.state_file.read_text()
+    entry = json.loads(text)["projects"][0]
     assert entry["pid"] == child.proc.pid and entry["since"] == 5000.0 and entry["restart_pending"] is False
+    assert entry["options"]["env"] == {"EXTRA_VAR": "<hidden>"} and '"yes"' not in text  # the value reached claude only
     assert oct(s.cfg.paths.state_file.parent.stat().st_mode & 0o777) == "0o700"
 
 

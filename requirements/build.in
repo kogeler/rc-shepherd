@@ -1,0 +1,4 @@
+# Build backend: install.sh and the development setup install it from requirements/build.txt,
+# pinned by hash, then build with --no-build-isolation. Keep pyproject.toml's
+# [build-system] requires on the same version. Regenerate: see CONTRIBUTING.md.
+hatchling

@@ -2,14 +2,13 @@
 
 **Keep your Claude Code projects one tap away on your phone.** rc-shepherd keeps a [Remote Control](https://code.claude.com/docs/en/remote-control) server running for every project you work on, so you can start or resume sessions from the Claude mobile app, Claude desktop or claude.ai/code at any time, without SSH-ing into the machine to type `claude rc` in tmux.
 
-[![CI](https://github.com/herbalizer404/rc-shepherd/actions/workflows/ci.yml/badge.svg)](https://github.com/herbalizer404/rc-shepherd/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/herbalizer404/rc-shepherd)](https://github.com/herbalizer404/rc-shepherd/releases)
+[![CI](https://github.com/kogeler/rc-shepherd/actions/workflows/ci.yml/badge.svg)](https://github.com/kogeler/rc-shepherd/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Coverage 100%](https://img.shields.io/badge/coverage-100%25-brightgreen)
 ![No dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/herbalizer404/rc-shepherd/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-![rc-shepherd demo: pipx install, service install, list, status](https://raw.githubusercontent.com/herbalizer404/rc-shepherd/main/docs/assets/demo.svg)
+![rc-shepherd demo: install from a clone, service install, list, status](docs/assets/demo.svg)
 
 > **Unofficial.** rc-shepherd is an independent community project. It is not affiliated with, endorsed by or supported by Anthropic. It runs the official, unmodified Claude Code CLI; "Claude" and "Claude Code" are trademarks of Anthropic.
 
@@ -43,19 +42,16 @@ skip   /home/me/code/demo  (untrusted: run `claude` there once)
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/herbalizer404/rc-shepherd/main/install.sh | sh
+git clone https://github.com/kogeler/rc-shepherd && sh rc-shepherd/install.sh
 ```
 
-The script installs rc-shepherd into its own virtual environment (`~/.local/share/rc-shepherd/venv`), links `rc-shepherd` into `~/.local/bin`, installs bash completion, asks before installing the user service, then runs `rc-shepherd doctor`. [Read it](https://github.com/herbalizer404/rc-shepherd/blob/main/install.sh) first if you prefer, or run it from a checkout:
+The script installs the checkout it belongs to into its own virtual environment (`~/.local/share/rc-shepherd/venv`), links `rc-shepherd` into `~/.local/bin`, installs bash completion, asks before installing the user service, then runs `rc-shepherd doctor`. [Read it](install.sh) first. The only download is the build backend (hatchling) from PyPI: exact versions checked by hash ([`requirements/build.txt`](requirements/build.txt)), wheels only.
 
-```bash
-git clone https://github.com/herbalizer404/rc-shepherd && sh rc-shepherd/install.sh
-```
+rc-shepherd is not published on PyPI: the `rc-shepherd` package there is not built from this repository. Install from a clone only.
 
-- Run it again to upgrade. It asks before restarting the service (that interrupts work in progress in its sessions); without a terminal it leaves the service running.
-- Options: `--yes` (no questions), `--no-service`, `--ref TAG` (e.g. `--ref v0.4.1`, see [releases](https://github.com/herbalizer404/rc-shepherd/releases)), `--source SPEC` (any pip requirement: a checkout, a wheel, `git+ssh://git@github.com/herbalizer404/rc-shepherd.git` for a private copy).
+- Run it again to upgrade, after `git pull` or `git checkout <tag>`. It asks before restarting the service (that interrupts work in progress in its sessions); without a terminal it leaves the service running.
+- Options: `--yes` (no questions), `--no-service`, `--source SPEC` (a pip requirement to install instead of the checkout: another checkout, a wheel, `git+file:///path/to/repo@TAG`).
 - Uninstall: `sh install.sh --uninstall`, or `--uninstall --purge` to also remove the configuration and state.
-- Without the script, from [PyPI](https://pypi.org/project/rc-shepherd/): `pipx install rc-shepherd` (or `uv tool install rc-shepherd`), then `rc-shepherd service install`.
 
 ## Quick start
 
@@ -96,7 +92,7 @@ Then open the Claude app: the project shows up as a Remote Control environment w
 
 ## Configuration
 
-`~/.config/rc-shepherd/config.toml`: every key is optional, unknown keys are rejected. See [`config.example.toml`](https://github.com/herbalizer404/rc-shepherd/blob/main/src/rc_shepherd/config.example.toml) for the full reference.
+`~/.config/rc-shepherd/config.toml`: every key is optional, unknown keys are rejected. See [`config.example.toml`](src/rc_shepherd/config.example.toml) for the full reference.
 
 ```toml
 [discovery]
@@ -136,11 +132,14 @@ Option changes are applied when a server next starts, so a reload never interrup
 ## Permissions and security
 
 - Leaving `permission_mode` empty keeps whatever your Claude Code settings say, exactly as if you had typed `claude rc` yourself. Approval prompts appear in the Claude app.
-- `bypassPermissions` is refused unless the same table also sets `allow_bypass = true`, and `doctor` reports it.
+- `bypassPermissions` is refused unless the same table also sets `allow_bypass = true`, and `doctor` reports it. The same goes for `extra_args`: without `allow_bypass = true` they may only hold flags that cannot change permissions or what sessions load (`--verbose`, `--debug`, `--debug-file`, `--remote-control-session-name-prefix`, `--[no-]create-session-in-dir`), so `--permission-mode` or `--settings` there cannot skip the checks made on the matching keys.
+- `doctor` also lists the options that run code or change what sessions may do: `extra_args`, `env` (names only), `settings`, `on_failure` and a custom `claude_bin`. The configuration file is trusted: protect it like your shell profile.
+- `env` values reach the server and every session, which can read them: keep secrets out of it. `config show`, the `--json` outputs and the state file show the variable names only.
+- The service runs Python with `-P`, so modules in its working folder (your home folder) are never imported. `doctor` reports a unit written before that: rewrite it with `rc-shepherd service install`.
 - `settings` files are passed with `--settings`. Keep them outside the projects (sessions could edit them) and not writable by other users; `doctor` checks both.
 - Sessions run on this machine with your user's rights. Anyone who can use your Claude account can use them.
-- Servers run with the service's `PATH`, captured when you run `service install` (`--path` to override).
-- See [SECURITY.md](https://github.com/herbalizer404/rc-shepherd/blob/main/SECURITY.md) for the security design and how to report a vulnerability.
+- Servers run with the service's `PATH`, captured when you run `service install` (`--path` to override). `service install` and `doctor` (also for a `PATH` set in `env`) warn about empty or relative entries and about folders that another user owns or can write to: they could choose the programs that sessions run.
+- See [SECURITY.md](SECURITY.md) for the security design and how to report a vulnerability.
 
 ## How it works
 
@@ -183,14 +182,16 @@ You remain bound by Anthropic's terms ([Claude Code legal and compliance](https:
 ## Development
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+python3 -m venv .venv
+.venv/bin/pip install --require-hashes --only-binary :all: -r requirements/dev.txt   # exact versions, by hash
+.venv/bin/pip install --no-build-isolation --no-deps -e .
 .venv/bin/ruff check src tests
 PYTHONSAFEPATH=1 .venv/bin/coverage run -m pytest && .venv/bin/coverage report   # 100% lines and branches
 RC_SHEPHERD_INTEGRATION=1 .venv/bin/pytest tests/test_install_script.py           # full install.sh run (uses PyPI)
 ```
 
-Tests use a fake `claude` executable and never start a real Remote Control server. See [CONTRIBUTING.md](https://github.com/herbalizer404/rc-shepherd/blob/main/CONTRIBUTING.md).
+Tests use a fake `claude` executable and never start a real Remote Control server. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](https://github.com/herbalizer404/rc-shepherd/blob/main/LICENSE)
+[MIT](LICENSE)
