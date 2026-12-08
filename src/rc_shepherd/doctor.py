@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import stat
 import subprocess
@@ -11,7 +12,7 @@ from pathlib import Path
 from rc_shepherd import procscan
 from rc_shepherd.config import Config, UnsafeStateDir, private_dir
 from rc_shepherd.discovery import DiscoveryError, discover
-from rc_shepherd.service import UNIT_NAME
+from rc_shepherd.service import UNIT_NAME, path_problems, unit_path, unit_path_env
 from rc_shepherd.supervisor import LOGIN_ERROR
 
 SERVER_MEMORY = 200 * 2**20  # rough resident size of an idle Remote Control server
@@ -42,6 +43,12 @@ def checks(cfg: Config, env: dict[str, str], run=subprocess.run, which=shutil.wh
             logged_in = False
         results.append(("ok", "logged in to Claude") if logged_in else
                        ("error", "not logged in: run `claude` then /login"))
+    # Options that run code or change what sessions may do: list them so that a change is noticed.
+    sup = cfg.supervisor
+    if sup.claude_bin != "claude":
+        results.append(("warning", f"claude_bin is {sup.claude_bin}: make sure it is Claude Code"))
+    if sup.on_failure:
+        results.append(("warning", f"on_failure runs a command, outside Claude's permission checks: {sup.on_failure}"))
 
     linger = _run(run, ["loginctl", "show-user", env.get("USER", ""), "-p", "Linger", "--value"])
     results.append(("ok", "lingering enabled") if linger.stdout.strip() == "yes" else
@@ -50,6 +57,16 @@ def checks(cfg: Config, env: dict[str, str], run=subprocess.run, which=shutil.wh
     results.append(("ok", "service active") if active.stdout.strip() == "active" else
                    ("warning", f"service not active ({active.stdout.strip() or 'unknown'}): "
                                + "rc-shepherd service install"))
+    try:
+        unit = unit_path(env).read_text(encoding="utf-8")
+    except OSError:
+        unit = ""
+    if unit and '"-P"' not in unit:  # written before -P was added: an upgrade with install.sh keeps it
+        results.append(("warning", "the service unit lets Python import modules from your home folder: "
+                                   "rewrite it with rc-shepherd service install"))
+    unit_env = unit_path_env(unit)  # where servers and their sessions look programs up
+    for problem in path_problems(unit_env) if unit_env else []:
+        results.append(("warning", f"service PATH: {problem}: rc-shepherd service install --path to fix"))
 
     try:
         candidates = discover(cfg)
@@ -65,6 +82,14 @@ def checks(cfg: Config, env: dict[str, str], run=subprocess.run, which=shutil.wh
         opts = c.options
         if opts.permission_mode == "bypassPermissions":
             results.append(("warning", f"{c.name}: bypassPermissions is enabled (allow_bypass = true)"))
+        if opts.extra_args:
+            results.append(("warning", f"{c.name}: extra_args passed to claude: {shlex.join(opts.extra_args)}"))
+        if opts.env:
+            names = ", ".join(name for name, _ in opts.env)  # not the values: they may be secrets
+            results.append(("warning", f"{c.name}: env sets {names} for the server and its sessions"))
+            env_path = dict(opts.env).get("PATH")  # replaces the unit's PATH: check it the same way
+            for problem in path_problems(env_path) if env_path else []:
+                results.append(("warning", f"{c.name}: env PATH: {problem}"))
         if opts.settings:
             results.extend(_check_settings(Path(opts.settings).expanduser(), c, served))
 
@@ -112,7 +137,7 @@ def _check_settings(settings: Path, candidate, served) -> list[tuple[str, str]]:
     name = candidate.name
     if not settings.is_file():
         return [("error", f"{name}: settings file not found: {settings}")]
-    out = []
+    out = [("warning", f"{name}: settings file {settings} applies to every session (hooks, permissions)")]
     for other in served:
         if settings.is_relative_to(other.path):
             out.append(("warning", f"{name}: settings file is inside {other.path}, sessions can edit it"))

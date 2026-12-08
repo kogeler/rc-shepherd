@@ -15,6 +15,11 @@ from typing import Any
 from rc_shepherd.units import parse_duration, parse_size
 
 PERMISSION_MODES = ("default", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions")
+# The only flags extra_args may hold without allow_bypass = true (from `claude remote-control --help`): none of
+# them changes permissions or what sessions load. Others, such as --permission-mode or --settings (whose file
+# can set the mode too), would skip the checks made on the matching keys; an allow-list also covers new flags.
+SAFE_EXTRA_FLAGS = ("--verbose", "-v", "--debug", "-d", "--debug-file", "--remote-control-session-name-prefix",
+                    "--create-session-in-dir", "--no-create-session-in-dir")
 SPAWN_MODES = ("same-dir", "worktree")
 CHROME_MODES = ("", "on", "off")
 DISCOVERY_MODES = ("auto", "list")
@@ -22,6 +27,7 @@ LOG_FORMATS = ("text", "json")
 UPDATE_MODES = ("idle", "off")
 TEMPLATE_FIELDS = {"name": "demo", "parent": "projects", "host": "localhost"}
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HIDDEN = "<hidden>"  # what JSON output and the state file show instead of env values
 
 
 class ConfigError(ValueError):
@@ -49,7 +55,8 @@ class ServerOptions:
     def as_dict(self) -> dict[str, Any]:
         data = {f.name: getattr(self, f.name) for f in fields(self)}
         data["extra_args"] = list(self.extra_args)
-        data["env"] = dict(self.env)
+        # env values may be secrets: `config show`, `list --json`, `status --json` and state.json get the names only.
+        data["env"] = {name: HIDDEN for name, _ in self.env}
         return data
 
 
@@ -290,8 +297,16 @@ def _server_options(table: _Table) -> dict[str, Any]:
 
 
 def _check_bypass(options: ServerOptions, where: str) -> None:
-    if options.permission_mode == "bypassPermissions" and not options.allow_bypass:
+    if options.allow_bypass:
+        return
+    if options.permission_mode == "bypassPermissions":
         raise ConfigError(f"{where}: permission_mode = \"bypassPermissions\" also needs allow_bypass = true")
+    # extra_args reach the command as they are: without this, they could set the mode past the check above.
+    for arg in options.extra_args:
+        flag = arg.split("=", 1)[0]
+        if arg.startswith("-") and flag not in SAFE_EXTRA_FLAGS:
+            raise ConfigError(f"{where}.extra_args: {flag} needs allow_bypass = true (use the matching key, such "
+                              f"as permission_mode or settings; allowed without it: {', '.join(SAFE_EXTRA_FLAGS)})")
 
 
 # -- loading -----------------------------------------------------------------

@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
+Hardening after a security audit of 0.6.1 (see `TODO.md`).
+
+- The service runs Python with `-P`: a module in the home folder (the unit's working folder) can no longer replace one that rc-shepherd imports. `doctor` reports a unit written without it: run `rc-shepherd service install` again to update it.
+- `extra_args` accept only flags that cannot change permissions or what sessions load (`--verbose`, `--debug`, `--debug-file`, `--remote-control-session-name-prefix`, `--[no-]create-session-in-dir`); any other flag, such as `--permission-mode` or `--settings`, needs `allow_bypass = true`.
+- `doctor` warns about `extra_args`, `env` (variable names only), `settings`, `on_failure` and a custom `claude_bin`.
+- `env` values are no longer shown: `config show`, `list --json`, `status --json` and the state file give `<hidden>` instead.
+- `service install` and `doctor` warn when the service's `PATH` (or one set in `env`) has an empty or relative entry, or a folder that another user owns or can write to.
+- `install.sh` runs from a checkout only: installing from GitHub without one (`curl | sh`) and `--ref` are gone. It installs the build backend from `requirements/build.txt` (exact versions, checked by hash, wheels only) and builds without fetching anything else. Development and CI use `requirements/dev.txt` and `requirements/ci.txt` the same way.
+- No longer published on PyPI: install from a clone. The release workflow is gone, and the links point to this repository.
 - README: animated terminal demo; repository link preview image (`docs/assets/`).
 
 ## 0.6.1

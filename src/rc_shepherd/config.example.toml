@@ -50,9 +50,13 @@ settings = ""
 chrome = ""
 # Name shown in the Claude apps. Fields: {name}, {parent}, {host}.
 name_template = "{name}"
-# Extra arguments appended to `claude remote-control`.
+# Extra arguments appended to `claude remote-control`, as they are. Without
+# allow_bypass = true, only these flags are accepted: -v/--verbose,
+# -d/--debug[=filter], --debug-file, --remote-control-session-name-prefix,
+# --[no-]create-session-in-dir. Use the keys above for the rest.
 extra_args = []
-# Extra environment variables for the server and its sessions.
+# Extra environment variables for the server and its sessions. Every session
+# can read them: no secrets. Outputs and the state file show the names only.
 env = {}
 
 # Declare projects explicitly: the list itself in "list" mode; in "auto"

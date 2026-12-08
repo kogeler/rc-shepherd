@@ -1,5 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+# Pinned: install.sh installs it by hash from requirements/build.txt (same version).
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -29,13 +30,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/herbalizer404/rc-shepherd"
-Changelog = "https://github.com/herbalizer404/rc-shepherd/blob/main/CHANGELOG.md"
-Issues = "https://github.com/herbalizer404/rc-shepherd/issues"
-Security = "https://github.com/herbalizer404/rc-shepherd/security/policy"
-
-[project.optional-dependencies]
-dev = ["pytest>=8", "coverage>=7.5", "ruff>=0.6"]
+Homepage = "https://github.com/kogeler/rc-shepherd"
+Changelog = "https://github.com/kogeler/rc-shepherd/blob/main/CHANGELOG.md"
+Security = "https://github.com/kogeler/rc-shepherd/security/policy"
 
 [project.scripts]
 rc-shepherd = "rc_shepherd.cli:main"

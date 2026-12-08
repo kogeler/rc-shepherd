@@ -1,0 +1,4 @@
+# CI: the development tools, uv for the install.sh tests and pip-audit.
+-r dev.in
+pip-audit
+uv

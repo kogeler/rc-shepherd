@@ -1,7 +1,8 @@
 """install.sh: argument and platform checks always run; a full install only with RC_SHEPHERD_INTEGRATION=1
-(it creates a virtual environment and downloads the build backend from PyPI)."""
+(it creates a virtual environment and downloads the build backend from PyPI, pinned by hash)."""
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -54,8 +55,8 @@ def test_help_and_bad_arguments(sandbox):
     result = run(env, "--help")
     assert result.returncode == 0 and "--uninstall" in result.stdout
     assert run(env, "--bogus").returncode == 2
-    assert "--ref needs a value" in run(env, "--ref").stderr
     assert "--source needs a value" in run(env, "--source").stderr
+    assert run(env, "--ref", "v1").returncode == 2  # gone: it installed from a remote repository
 
 
 def test_refuses_other_systems_and_old_python(sandbox):
@@ -69,25 +70,27 @@ def test_refuses_other_systems_and_old_python(sandbox):
     assert result.returncode == 1 and "is not Python 3.11 or newer" in result.stderr
 
 
-def test_git_source_needs_git(sandbox, tmp_path):
-    _, _, env = sandbox
-    # A copy outside the checkout installs from git; with no git available it stops early.
-    copy = tmp_path / "install.sh"
-    copy.symlink_to(SCRIPT)
-    no_git = tmp_path / "nogit"
-    no_git.mkdir()
-    for tool in ("uname", "dirname", "grep"):
-        os.symlink(shutil.which(tool), no_git / tool)
-    result = run({**env, "PATH": str(no_git)}, script=copy)
-    assert result.returncode == 1 and "git is required" in result.stderr
-
-
 def tools(folder: Path, *names: str) -> str:
     """A PATH holding only these system tools (plus what the test adds)."""
     folder.mkdir(exist_ok=True)
     for name in names:
         os.symlink(shutil.which(name), folder / name)
     return str(folder)
+
+
+def test_needs_a_checkout(sandbox, tmp_path):
+    home, _, env = sandbox
+    # A copy outside a checkout has nothing to install and no pinned build requirements.
+    copy = tmp_path / "install.sh"
+    copy.symlink_to(SCRIPT)
+    minimal = tools(tmp_path / "tools", "uname", "dirname", "grep")
+    result = run({**env, "PATH": minimal}, script=copy)
+    assert result.returncode == 1 and "run install.sh from a checkout" in result.stderr
+    # Not even with --source, nor next to a pyproject.toml without requirements/build.txt.
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "rc-shepherd"\n')
+    result = run({**env, "PATH": minimal}, "--source", str(ROOT), script=copy)
+    assert result.returncode == 1 and "run install.sh from a checkout" in result.stderr
+    assert not (home / ".local").exists()
 
 
 BASIC = ("uname", "dirname", "grep", "mkdir", "rm")
@@ -177,7 +180,7 @@ def test_full_install_upgrade_and_uninstall(sandbox, tmp_path):
     result = run({**env, "RC_SHEPHERD_CGROUP": str(inside)}, "--yes")
     assert "will disconnect" in result.stdout and "--no-block restart rc-shepherd.service" in log.read_text()
 
-    # Same version from another commit of a git source (e.g. main, then --ref vX.Y.Z):
+    # Same version from another commit of a git source (e.g. main, then a tag):
     # pip keeps an installed version unless forced, so the other commit must still be installed.
     repo = tmp_path / "repo"
     shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", ".venv", "*cache*", "coverage"))
@@ -223,3 +226,18 @@ def test_install_with_uv_when_venv_is_missing(sandbox, tmp_path):
     result = run(env, "--uninstall", "--purge", "--yes")
     assert result.returncode == 0 and not venv.parent.exists() and not (home / ".config" / "rc-shepherd").exists()
     assert not (home / ".config" / "systemd" / "user" / "rc-shepherd.service").exists()
+
+
+@integration
+def test_build_backend_must_match_its_pinned_hash(sandbox, tmp_path):
+    home, _, env = sandbox
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", ".venv", "*cache*", "coverage"))
+    # A link, as kcov only measures install.sh itself: a copy would overwrite its report with an empty one.
+    (repo / "install.sh").unlink()
+    (repo / "install.sh").symlink_to(SCRIPT)
+    build = repo / "requirements" / "build.txt"
+    build.write_text(re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "0" * 64, build.read_text()))
+    result = run(env, "--no-service", script=repo / "install.sh")
+    assert result.returncode != 0 and "HASHES" in result.stderr.upper()
+    assert not (home / ".local" / "bin" / "rc-shepherd").exists()

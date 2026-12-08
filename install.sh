@@ -1,16 +1,17 @@
 #!/bin/sh
 # rc-shepherd installer for Linux (systemd user service).
 #
-#   curl -fsSL https://raw.githubusercontent.com/herbalizer404/rc-shepherd/main/install.sh | sh
-#   sh install.sh [--yes] [--no-service] [--ref REF] [--source SPEC]
+#   git clone https://github.com/kogeler/rc-shepherd && sh rc-shepherd/install.sh
+#   sh install.sh [--yes] [--no-service] [--source SPEC]
 #   sh install.sh --uninstall [--purge] [--yes]
 #
-# It installs rc-shepherd into its own virtual environment, links the command
-# into ~/.local/bin, installs bash completion, then offers to install (or
-# restart) the user service. Read it before piping it into a shell.
+# Run it from a checkout. It installs that checkout (or --source) into its own
+# virtual environment, links the command into ~/.local/bin, installs bash
+# completion, then offers to install (or restart) the user service. The build
+# backend comes from PyPI pinned by hash (requirements/build.txt): nothing
+# unpinned is downloaded.
 set -eu
 
-REPO_URL="https://github.com/herbalizer404/rc-shepherd"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 APP_DIR="$DATA_DIR/rc-shepherd"
 VENV="$APP_DIR/venv"
@@ -26,7 +27,6 @@ ASSUME_YES=0
 SERVICE=1
 UNINSTALL=0
 PURGE=0
-REF="${RC_SHEPHERD_REF:-main}"
 SOURCE="${RC_SHEPHERD_SOURCE:-}"
 
 say() { printf '%s\n' "$*"; }
@@ -39,26 +39,24 @@ Usage: install.sh [options]
 
   --yes             answer yes to every question (install or restart the service)
   --no-service      do not install or restart the systemd user service
-  --ref REF         git branch or tag to install (default: main)
-  --source SPEC     pip requirement to install instead, e.g. a local checkout,
-                    a wheel or git+ssh://git@github.com/herbalizer404/rc-shepherd.git
+  --source SPEC     pip requirement to install instead of this checkout, e.g.
+                    another checkout, a wheel or git+file:///path/to/repo@TAG
   --uninstall       remove the service, the command and its virtual environment
   --purge           with --uninstall: also remove the configuration and state
   -h, --help        show this help
 
-Environment: RC_SHEPHERD_SOURCE, RC_SHEPHERD_REF, RC_SHEPHERD_PYTHON,
-RC_SHEPHERD_BIN_DIR, XDG_DATA_HOME, XDG_CONFIG_HOME.
+Environment: RC_SHEPHERD_SOURCE, RC_SHEPHERD_PYTHON, RC_SHEPHERD_BIN_DIR,
+XDG_DATA_HOME, XDG_CONFIG_HOME.
 EOF
 }
 
-# Everything runs from main, called on the last line: if the download stops halfway
-# through `curl | sh`, the shell never reaches the call and nothing is executed.
+# Everything runs from main, called on the last line: a truncated copy of this file
+# never reaches the call, so nothing is executed.
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes|-y) ASSUME_YES=1 ;;
             --no-service) SERVICE=0 ;;
-            --ref) [ $# -ge 2 ] || die "--ref needs a value"; REF="$2"; shift ;;
             --source) [ $# -ge 2 ] || die "--source needs a value"; SOURCE="$2"; shift ;;
             --uninstall) UNINSTALL=1 ;;
             --purge) PURGE=1 ;;
@@ -68,7 +66,7 @@ main() {
         shift
     done
 
-    # ask QUESTION DEFAULT(y|n): reads the answer from the terminal, even under `curl | sh`.
+    # ask QUESTION DEFAULT(y|n): reads the answer from the terminal, even when stdin is not one.
     ask() {
         if [ "$ASSUME_YES" = 1 ]; then
             return 0
@@ -143,15 +141,14 @@ main() {
         [ -n "$PYTHON" ] || die "Python 3.11 or newer is required (set RC_SHEPHERD_PYTHON to use another one)"
     fi
 
-    if [ -z "$SOURCE" ]; then
-        # Run from a checkout: install that checkout. Piped from curl: install from git.
-        here=$(dirname -- "$0")
-        if [ -f "$0" ] && [ -f "$here/pyproject.toml" ] && grep -q '^name = "rc-shepherd"' "$here/pyproject.toml"; then
-            SOURCE=$(cd -- "$here" && pwd)
-        else
-            SOURCE="git+$REPO_URL@$REF"
-        fi
+    # The checkout this script belongs to: its pinned build requirements are used for any source.
+    here=$(dirname -- "$0")
+    if [ ! -f "$0" ] || [ ! -f "$here/requirements/build.txt" ] || ! grep -qs '^name = "rc-shepherd"' "$here/pyproject.toml"; then
+        die "run install.sh from a checkout of rc-shepherd (git clone, then sh rc-shepherd/install.sh)"
     fi
+    here=$(CDPATH='' cd -- "$here" && pwd)
+    BUILD_REQUIREMENTS="$here/requirements/build.txt"
+    [ -n "$SOURCE" ] || SOURCE="$here"
     case "$SOURCE" in
         git+*) command -v git >/dev/null 2>&1 || die "git is required to install from $SOURCE" ;;
     esac
@@ -166,14 +163,19 @@ main() {
         if ! "$PYTHON" -m venv "$VENV" 2>/dev/null; then
             rm -rf "$VENV"
             command -v uv >/dev/null 2>&1 || die "cannot create a virtual environment: install python3-venv (or uv)"
-            uv venv --quiet --python "$PYTHON" "$VENV"
+            uv venv --quiet --no-python-downloads --python "$PYTHON" "$VENV"
         fi
     fi
+    # The build backend: exact versions checked by hash, wheels only (no setup code runs).
+    # The build then uses it (--no-build-isolation) instead of fetching the latest one.
     # Reinstall every time: the same version number can come from another commit or tag.
-    if [ -x "$VENV/bin/pip" ]; then
-        PIP_DISABLE_PIP_VERSION_CHECK=1 "$VENV/bin/pip" install --quiet --upgrade --force-reinstall "$SOURCE"
+    pip="$VENV/bin/pip"
+    if [ -x "$pip" ]; then
+        PIP_DISABLE_PIP_VERSION_CHECK=1 "$pip" install --quiet --require-hashes --only-binary :all: -r "$BUILD_REQUIREMENTS"
+        PIP_DISABLE_PIP_VERSION_CHECK=1 "$pip" install --quiet --no-build-isolation --no-deps --force-reinstall "$SOURCE"
     else
-        uv pip install --quiet --python "$VENV/bin/python" --reinstall "$SOURCE"
+        uv pip install --quiet --python "$VENV/bin/python" --require-hashes --only-binary :all: -r "$BUILD_REQUIREMENTS"
+        uv pip install --quiet --python "$VENV/bin/python" --no-build-isolation --no-deps --reinstall "$SOURCE"
     fi
     version=$("$VENV/bin/rc-shepherd" --version)
 

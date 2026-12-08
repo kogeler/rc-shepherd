@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from pathlib import Path
@@ -158,7 +159,7 @@ log_format = "json"
     assert (s.backoff_base, s.backoff_max, s.healthy_after, s.stop_timeout) == (1, 60, 300, 3)
     assert (s.min_free_memory, s.on_failure_after, s.log_format, s.idle_after) == (2**30, 2, "json", 600)
     dumped = dumps_json(cfg)
-    assert '"permission_mode": "plan"' in dumped and '"A": "1"' in dumped
+    assert '"permission_mode": "plan"' in dumped and '"A": "<hidden>"' in dumped and '"1"' not in dumped
 
 
 @pytest.mark.parametrize("text, message", [
@@ -197,12 +198,30 @@ log_format = "json"
     ("[[project]]\npath = \"/a\"\nfoo = 1", "project[0]: unknown key(s): foo"),
     ("[[project]]\npath = \"/a\"\n[[project]]\npath = \"/a\"", "declared twice"),
     ("[[project]]\npath = \"/a\"\npermission_mode = \"bypassPermissions\"", "project[0]: permission_mode"),
+    # Permissions changed through extra_args instead, as separate or `=` arguments, or hidden behind a safe flag.
+    ("[defaults]\nextra_args = [\"--permission-mode\", \"bypassPermissions\"]",
+     "defaults.extra_args: --permission-mode needs allow_bypass = true"),
+    ("[defaults]\nextra_args = [\"--permission-mode=plan\"]", "defaults.extra_args: --permission-mode needs"),
+    ("[defaults]\nextra_args = [\"--settings\", \"/tmp/s.json\"]", "defaults.extra_args: --settings needs"),
+    ("[defaults]\nextra_args = [\"--debug-file\", \"--settings=/tmp/s.json\"]", "extra_args: --settings needs"),
+    ("[defaults]\nextra_args = [\"--\", \"--settings\"]", "defaults.extra_args: -- needs"),
+    ("[[project]]\npath = \"/a\"\nextra_args = [\"--dangerously-skip-permissions\"]",
+     "project[0].extra_args: --dangerously-skip-permissions needs"),
+    ("[[project]]\npath = \"/a\"\nextra_args = [\"--some-future-flag\"]", "project[0].extra_args: --some-future-flag"),
     ("[discovery]\nmode = \"list\"", "needs at least one"),
     ("[discovery\n", "config.toml"),
 ])
 def test_invalid_config(load, text, message):
     with pytest.raises(ConfigError, match=re.escape(message)):
         load(text)
+
+
+def test_extra_args_safe_flags_and_allow_bypass(load):
+    safe = ["--verbose", "-d", "--debug=api,hooks", "--debug-file", "/tmp/rc.log", "--no-create-session-in-dir",
+            "--remote-control-session-name-prefix=box"]
+    assert load(f"[defaults]\nextra_args = {json.dumps(safe)}\n").defaults.extra_args == tuple(safe)
+    cfg = load('[[project]]\npath = "/a"\nallow_bypass = true\nextra_args = ["--settings", "/tmp/s.json"]\n')
+    assert cfg.options_for(Path("/a")).extra_args == ("--settings", "/tmp/s.json")
 
 
 def test_list_mode_with_projects(load):
