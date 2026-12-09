@@ -59,6 +59,9 @@ def find_external_servers(paths: set[Path], own_pid: int, proc_root: Path = Path
     return found
 
 
+EXECUTABLE_NAMES = {b"rc-shepherd", b"rc-shepherd-linux-amd64", b"rc-shepherd-linux-arm64"}
+
+
 def is_supervisor(pid: object, proc_root: Path = Path("/proc")) -> bool:
     """True when `pid` runs rc-shepherd (guards against a stale state file and a reused pid)."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -67,7 +70,8 @@ def is_supervisor(pid: object, proc_root: Path = Path("/proc")) -> bool:
         argv = (proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")
     except OSError:
         return False
-    return any(a == b"rc_shepherd" or a.endswith(b"/rc-shepherd") or a == b"rc-shepherd" for a in argv)
+    # python -m rc_shepherd, the console script, or the standalone executable under its release name.
+    return any(a == b"rc_shepherd" or a.rsplit(b"/", 1)[-1] in EXECUTABLE_NAMES for a in argv)
 
 
 def children_of(pid: int, proc_root: Path = Path("/proc")) -> list[int]:

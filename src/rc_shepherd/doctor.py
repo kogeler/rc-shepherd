@@ -61,7 +61,8 @@ def checks(cfg: Config, env: dict[str, str], run=subprocess.run, which=shutil.wh
         unit = unit_path(env).read_text(encoding="utf-8")
     except OSError:
         unit = ""
-    if unit and '"-P"' not in unit:  # written before -P was added: an upgrade with install.sh keeps it
+    # Written before -P was added (an upgrade with install.sh keeps it); a standalone executable needs none.
+    if '"-m" "rc_shepherd"' in unit and '"-P"' not in unit:
         results.append(("warning", "the service unit lets Python import modules from your home folder: "
                                    "rewrite it with rc-shepherd service install"))
     unit_env = unit_path_env(unit)  # where servers and their sessions look programs up

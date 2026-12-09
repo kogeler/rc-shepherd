@@ -1,42 +1,69 @@
 name: CI
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
-  pull_request:
+  # The release workflow runs the whole CI as its gate.
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Base branch or commit for the version comparison
+        required: true
+        default: main
+        type: string
 
 permissions:
   contents: read
 
-# Python packages come from requirements/*.txt only: exact versions, checked by hash.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+# Python packages come from requirements/*.txt only: exact versions, checked by hash,
+# wheels only. Tools downloaded from GitHub releases are checked against a SHA-256 kept here.
+# Actions are pinned to a full commit SHA; Dependabot updates them.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: |
           pip install --require-hashes --only-binary :all: -r requirements/dev.txt
           pip install --no-build-isolation --no-deps -e .
-      - run: ruff check src tests
+      - run: ruff check --output-format=github src tests scripts
       - run: coverage run -m pytest
         env:
           PYTHONSAFEPATH: "1"
       - run: coverage report
 
   install:
-    runs-on: ubuntu-latest
+    name: install.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: shellcheck --shell=sh install.sh
       - run: sudo apt-get update -q && sudo apt-get install -y -q kcov dash
       - run: |
@@ -62,25 +89,280 @@ jobs:
           RC_SHEPHERD_INTEGRATION: "1"
 
   security:
-    runs-on: ubuntu-latest
+    name: Secrets and vulnerable packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: gitleaks (full history)
         env:
-          GITLEAKS_VERSION: 8.24.3
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
-          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
           archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -sSfLO "$base/$archive"
-          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" | grep " $archive\$" | sha256sum -c -
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "$GITLEAKS_SHA256  $archive" | sha256sum -c -
           tar xzf "$archive" gitleaks
           ./gitleaks git --redact --verbose --exit-code 1 .
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: |
           pip install --require-hashes --only-binary :all: -r requirements/ci.txt
-          pip install --no-build-isolation --no-deps -e .
-          pip-audit --skip-editable
+      # Every requirements file, including the packages that build the standalone executables.
+      - run: |
+          for file in requirements/*.txt; do
+            echo "== $file"
+            pip-audit --strict --progress-spinner=off --disable-pip --require-hashes -r "$file"
+          done
+
+  actionlint:
+    name: Workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # Also runs shellcheck on every run: block (shellcheck comes with the runner image).
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$archive"
+          echo "$ACTIONLINT_SHA256  $archive" | sha256sum -c -
+          tar xzf "$archive" actionlint
+          ./actionlint -color
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # A pull request from a fork gets no access to the dependency graph; the security
+      # job audits every requirements file either way.
+      - if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
+        with:
+          fail-on-severity: moderate
+          fail-on-scopes: runtime, development, unknown
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    # Code scanning is free on public repositories only.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          # The category of the former codeql.yml workflow: existing alerts stay attached.
+          category: .github/workflows/codeql.yml:analyze/language:${{ matrix.language }}
+
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      candidate: ${{ steps.candidate.outputs.version }}
+    steps:
+      - name: Check out the base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_ref }}
+          path: base
+          persist-credentials: false
+      - name: Check out the proposed change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Read the publication state of the proposed version
+        id: releases
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          VERSION_PATH: source/.version
+        with:
+          script: |
+            const fs = await import("node:fs/promises");
+            const stable = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+            const version = (await fs.readFile(process.env.VERSION_PATH, "utf8")).trim();
+            if (!stable.test(version)) throw new Error(".version is not a stable X.Y.Z version");
+            let published = false;
+            try {
+              const release = await github.rest.repos.getReleaseByTag({ ...context.repo, tag: `v${version}` });
+              published = !release.data.draft && !release.data.prerelease;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            // Empty while the proposed version is published.
+            let latest = "";
+            if (!published) {
+              latest = "0.0.0";
+              try {
+                const release = await github.rest.repos.getLatestRelease({ ...context.repo });
+                latest = release.data.tag_name.replace(/^v/, "");
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+              if (!stable.test(latest)) throw new Error("the latest release is not a vX.Y.Z tag");
+            }
+            core.setOutput("latest", latest);
+      - name: Require a raised version where it is due
+        id: base
+        working-directory: source
+        env:
+          LATEST: ${{ steps.releases.outputs.latest }}
+        run: |
+          # Before .version existed, every version counts as raised.
+          base="$(cat ../base/.version 2>/dev/null || echo 0.0.0)"
+          echo "version=$base" >> "$GITHUB_OUTPUT"
+          if [ -n "$LATEST" ]; then
+            python -I scripts/release_meta.py check --base "$base" --latest-release "$LATEST"
+          else
+            python -I scripts/release_meta.py check --base "$base" --published
+          fi
+      # A pull request from this repository that raises .version publishes its executables
+      # as a prerelease X.Y.Z-prN.gSHA7, replaced by every push.
+      - name: Name the pull request candidate
+        id: candidate
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: source
+        env:
+          BASE: ${{ steps.base.outputs.version }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          version="$(python -I scripts/release_meta.py candidate --base "$BASE" --pr "$PR_NUMBER" --sha "$HEAD_SHA")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  standalone:
+    name: Standalone (linux-${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runner image: the executables need its glibc (2.39) or newer.
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Build
+        env:
+          # Empty unless this pull request publishes a candidate.
+          RC_SHEPHERD_BUILD_VERSION: ${{ needs.version.outputs.candidate }}
+        run: |
+          python -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" install --require-hashes --only-binary :all: -r requirements/standalone.txt
+          "$RUNNER_TEMP/build/bin/python" -I scripts/build_standalone.py
+          test -x "dist/rc-shepherd-linux-${{ matrix.arch }}"
+      - name: Start this user's systemd manager
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+      - name: Smoke test (foreground, systemd user unit, service install)
+        env:
+          VERSION: ${{ needs.version.outputs.candidate }}
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          python -I scripts/smoke_standalone.py "dist/rc-shepherd-linux-${{ matrix.arch }}" \
+            --version "${VERSION:-$(cat .version)}" --systemd --service
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: standalone-linux-${{ matrix.arch }}
+          path: dist/rc-shepherd-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Writes only release metadata and already smoke-tested files; never checks out or
+  # runs pull request code with the write token.
+  candidate:
+    name: Publish pull request candidate
+    needs: [version, standalone]
+    if: needs.version.outputs.candidate != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: standalone-linux-*
+          path: candidate
+          merge-multiple: true
+      - name: Replace this pull request's candidate prerelease
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.candidate }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          assets=(rc-shepherd-linux-amd64 rc-shepherd-linux-arm64)
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release list --limit 1000 --json tagName --jq '.[].tagName' \
+            | { grep -E "^v[0-9]+\.[0-9]+\.[0-9]+-pr${PR_NUMBER}\.g[0-9a-f]{7}$" || true; } \
+            | while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
+          gh release create "v$VERSION" "${assets[@]}" SHA256SUMS.txt \
+            --prerelease --latest=false --target "$HEAD_SHA" \
+            --title "${VERSION%%-*} candidate · PR #$PR_NUMBER · ${HEAD_SHA:0:7}" \
+            --notes "Candidate build of $PR_URL at commit \`$HEAD_SHA\`, replaced by the next push and removed when ${VERSION%%-*} is released."
+
+  # The only check that branch protection needs: renamed jobs and matrix changes cannot
+  # leave a pull request waiting for a check that never reports. always() keeps it
+  # reporting when a job fails or is cancelled (a skipped required check counts as passed).
+  # Dependency review is skipped by design outside pull requests, CodeQL in a private
+  # repository. The candidate prerelease is a convenience, not a merge gate.
+  result:
+    name: CI result
+    if: always()
+    needs: [test, install, security, actionlint, dependency-review, codeql, version, standalone]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every job succeeded
+        if: >-
+          contains(needs.*.result, 'failure') ||
+          contains(needs.*.result, 'cancelled') ||
+          (github.event_name == 'pull_request' && !github.event.repository.private && contains(needs.*.result, 'skipped'))
+        run: exit 1

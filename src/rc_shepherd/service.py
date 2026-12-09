@@ -96,10 +96,17 @@ def unit_path(env: dict[str, str]) -> Path:
     return Path(base) / "systemd" / "user" / UNIT_NAME
 
 
-def render_unit(python: str, path_env: str, config: Path | None = None) -> str:
+def own_command(python: str = sys.executable, frozen: bool = getattr(sys, "frozen", False)) -> list[str]:
+    """How the service starts this rc-shepherd: the standalone executable itself, or Python."""
+    if frozen:
+        return [python]
     # -P: with -m, Python would put the working folder (%h) first in sys.path, so a stray
     # ~/json.py or ~/rc_shepherd/ would be imported into the supervisor.
-    exec_start = [python, "-P", "-m", "rc_shepherd"]
+    return [python, "-P", "-m", "rc_shepherd"]
+
+
+def render_unit(command: list[str], path_env: str, config: Path | None = None) -> str:
+    exec_start = list(command)
     if config is not None:
         exec_start += ["--config", str(config)]
     exec_start.append("run")
@@ -142,13 +149,13 @@ def inside_unit(cgroup_file: Path = Path("/proc/self/cgroup")) -> bool:
         return False
 
 
-def install(env: dict[str, str], out, run=subprocess.run, python: str = sys.executable,
+def install(env: dict[str, str], out, run=subprocess.run, command: list[str] | None = None,
             path_env: str | None = None, config: Path | None = None, start: bool = True,
             cgroup_file: Path = Path("/proc/self/cgroup")) -> int:
     target = unit_path(env)
     target.parent.mkdir(parents=True, exist_ok=True)
     path_env = path_env or env.get("PATH", "/usr/bin:/bin")
-    target.write_text(render_unit(python, path_env, config), encoding="utf-8")
+    target.write_text(render_unit(command or own_command(), path_env, config), encoding="utf-8")
     print(f"wrote {target}", file=out)
     for problem in path_problems(path_env):
         print(f"warning: PATH: {problem}; set a safe one with --path", file=out)

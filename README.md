@@ -35,7 +35,7 @@ skip   /home/me/code/demo  (untrusted: run `claude` there once)
 
 ## Requirements
 
-- Linux with systemd (user services), Python 3.11+
+- Linux with systemd (user services), Python 3.11+ (not needed by the standalone executable)
 - [Claude Code](https://code.claude.com) logged in with a Claude subscription that includes Remote Control
 - Lingering enabled so the service survives logouts: `sudo loginctl enable-linger "$USER"`
 
@@ -52,6 +52,18 @@ rc-shepherd is not published on PyPI: the `rc-shepherd` package there is not bui
 - Run it again to upgrade, after `git pull` or `git checkout <tag>`. It asks before restarting the service (that interrupts work in progress in its sessions); without a terminal it leaves the service running.
 - Options: `--yes` (no questions), `--no-service`, `--source SPEC` (a pip requirement to install instead of the checkout: another checkout, a wheel, `git+file:///path/to/repo@TAG`).
 - Uninstall: `sh install.sh --uninstall`, or `--uninstall --purge` to also remove the configuration and state.
+
+### Standalone executable
+
+Every [release](https://github.com/kogeler/rc-shepherd/releases) carries `rc-shepherd-linux-amd64` and `rc-shepherd-linux-arm64`: one file each, with Python 3.14 and rc-shepherd inside, for glibc 2.39 or newer (Ubuntu 24.04, Debian 13 or later). Check it against the release's `SHA256SUMS.txt`, then put it where only you (or root) can write, for example:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+install -m 0755 rc-shepherd-linux-amd64 ~/.local/bin/rc-shepherd
+rc-shepherd service install   # the unit starts this executable
+```
+
+`install.sh` does not use it yet.
 
 ## Quick start
 
@@ -185,7 +197,7 @@ You remain bound by Anthropic's terms ([Claude Code legal and compliance](https:
 python3 -m venv .venv
 .venv/bin/pip install --require-hashes --only-binary :all: -r requirements/dev.txt   # exact versions, by hash
 .venv/bin/pip install --no-build-isolation --no-deps -e .
-.venv/bin/ruff check src tests
+.venv/bin/ruff check src tests scripts
 PYTHONSAFEPATH=1 .venv/bin/coverage run -m pytest && .venv/bin/coverage report   # 100% lines and branches
 RC_SHEPHERD_INTEGRATION=1 .venv/bin/pytest tests/test_install_script.py           # full install.sh run (uses PyPI)
 ```
