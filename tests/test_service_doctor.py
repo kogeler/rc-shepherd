@@ -2,6 +2,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,19 +13,27 @@ from rc_shepherd import doctor, service
 from rc_shepherd.config import load_config
 
 LINGER = ("loginctl", "show-user")
+PY = ["/py", "-P", "-m", "rc_shepherd"]
 
 
 # -- service --------------------------------------------------------------------
 def test_render_unit_quotes_and_config():
-    unit = service.render_unit('/opt/py "3"/python', "/a b:/usr/bin", Path("/c/k.toml"))
+    python = service.own_command('/opt/py "3"/python', frozen=False)
+    unit = service.render_unit(python, "/a b:/usr/bin", Path("/c/k.toml"))
     assert 'Environment="PATH=/a b:/usr/bin"' in unit
     assert 'ExecStart="/opt/py \\"3\\"/python" "-P" "-m" "rc_shepherd" "--config" "/c/k.toml" "run"' in unit
     assert "RestartPreventExitStatus=78" in unit and "KillMode=mixed" in unit
-    assert '"--config"' not in service.render_unit("/py", "/bin")
+    assert '"--config"' not in service.render_unit(PY, "/bin")
     # systemd would expand %h and $HOME: both must reach the program as written.
-    unit = service.render_unit("/py", "/odd%h$HOME", Path("/c/100%/$HOME.toml"))
+    unit = service.render_unit(PY, "/odd%h$HOME", Path("/c/100%/$HOME.toml"))
     assert 'Environment="PATH=/odd%%h$HOME"' in unit
     assert '"--config" "/c/100%%/$$HOME.toml"' in unit
+
+
+def test_standalone_executable_unit():
+    assert service.own_command("/opt/rc-shepherd", frozen=True) == ["/opt/rc-shepherd"]
+    unit = service.render_unit(service.own_command("/opt/rc-shepherd", frozen=True), "/bin", Path("/c.toml"))
+    assert 'ExecStart="/opt/rc-shepherd" "--config" "/c.toml" "run"' in unit
 
 
 @pytest.fixture
@@ -49,9 +58,10 @@ def test_inside_unit(outside, inside, tmp_path):
 def test_install_writes_unit_and_starts(env, outside):
     run = FakeRun({LINGER: (0, "yes\n")})
     out = io.StringIO()
-    assert service.install(env, out, run=run, python="/py", cgroup_file=outside) == 0
+    assert service.install(env, out, run=run, cgroup_file=outside) == 0
     unit = service.unit_path(env).read_text()
-    assert 'Environment="PATH=/usr/bin:/bin"' in unit and 'ExecStart="/py"' in unit
+    assert 'Environment="PATH=/usr/bin:/bin"' in unit
+    assert f'ExecStart="{sys.executable}" "-P" "-m" "rc_shepherd" "run"' in unit
     assert run.calls[-1] == ["systemctl", "--user", "restart", service.UNIT_NAME]
     assert "warning" not in out.getvalue() and "installed and started" in out.getvalue()
 
@@ -59,7 +69,7 @@ def test_install_writes_unit_and_starts(env, outside):
 def test_install_from_inside_the_unit_reports_before_restarting(env, inside):
     run = FakeRun({LINGER: (0, "no\n")})
     out = io.StringIO()
-    assert service.install(env, out, run=run, python="/py", cgroup_file=inside) == 0
+    assert service.install(env, out, run=run, command=PY, cgroup_file=inside) == 0
     assert run.calls[-1] == ["systemctl", "--user", "--no-block", "restart", service.UNIT_NAME]
     text = out.getvalue()
     assert text.index("lingering is off") < text.index("will disconnect, then reattach")
@@ -68,7 +78,7 @@ def test_install_from_inside_the_unit_reports_before_restarting(env, inside):
 def test_install_without_start_warns_about_linger(env, inside):
     run = FakeRun({LINGER: (0, "no\n")})
     out = io.StringIO()
-    assert service.install(env, out, run=run, python="/py", path_env="/x", start=False, cgroup_file=inside) == 0
+    assert service.install(env, out, run=run, command=PY, path_env="/x", start=False, cgroup_file=inside) == 0
     assert not any("restart" in c for c in run.calls)
     assert "lingering is off" in out.getvalue() and 'PATH=/x"' in service.unit_path(env).read_text()
     assert out.getvalue().endswith("service installed\n")
@@ -78,12 +88,12 @@ def test_install_without_start_warns_about_linger(env, inside):
 def test_install_reports_systemctl_failures(env, failing, outside):
     run = FakeRun({("systemctl", "--user", failing): (1, ""), LINGER: (0, "yes")})
     out = io.StringIO()
-    assert service.install(env, out, run=run, python="/py", cgroup_file=outside) == 1
+    assert service.install(env, out, run=run, command=PY, cgroup_file=outside) == 1
     assert f"{failing} failed" in out.getvalue()
 
 
 def test_uninstall(env, outside, inside):
-    service.install(env, io.StringIO(), run=FakeRun({LINGER: (0, "yes")}), python="/py", cgroup_file=outside)
+    service.install(env, io.StringIO(), run=FakeRun({LINGER: (0, "yes")}), command=PY, cgroup_file=outside)
     run = FakeRun()
     out = io.StringIO()
     assert service.uninstall(env, out, run=run, cgroup_file=outside) == 0
@@ -106,7 +116,7 @@ def test_passthrough():
     # Only rc-shepherd's own lines by default, not what the sessions' programs log (sudo...).
     assert run.calls[1][-5:] == ["-t", "rc-shepherd", "-t", "python3", "-f"]
     assert run.calls[2][-1] == "200"
-    assert "SyslogIdentifier=rc-shepherd" in service.render_unit("/py", "/bin")
+    assert "SyslogIdentifier=rc-shepherd" in service.render_unit(PY, "/bin")
 
 
 def test_unit_path_respects_xdg():
@@ -115,7 +125,7 @@ def test_unit_path_respects_xdg():
 
 def test_unit_path_env_reads_back_what_render_unit_wrote():
     odd = '/a "q"\\b/100%h/$HOME:/usr/bin'
-    assert service.unit_path_env(service.render_unit("/py", odd)) == odd
+    assert service.unit_path_env(service.render_unit(PY, odd)) == odd
     assert service.unit_path_env("[Service]\nEnvironment=PYTHONUNBUFFERED=1\n") is None
 
 
@@ -174,7 +184,7 @@ def test_path_problems(tmp_path):
 def test_install_warns_about_an_unsafe_path(env, inside, tmp_path):
     out = io.StringIO()
     run = FakeRun({LINGER: (0, "yes")})
-    assert service.install(env, out, run=run, python="/py", path_env="/usr/bin:.", start=False, cgroup_file=inside) == 0
+    assert service.install(env, out, run=run, command=PY, path_env="/usr/bin:.", start=False, cgroup_file=inside) == 0
     assert "warning: PATH: . is relative: programs are looked up from the current folder; " \
            "set a safe one with --path" in out.getvalue()
 
@@ -200,9 +210,13 @@ def test_doctor_healthy(load, env, projects, tmp_path):
     cfg = load("")
     (tmp_path / "meminfo").write_text("MemAvailable: 99999999 kB\n")
     service.unit_path(env).parent.mkdir(parents=True)
-    service.unit_path(env).write_text(service.render_unit("/py", "/bin"))
+    service.unit_path(env).write_text(service.render_unit(PY, "/bin"))
     results = doctor.checks(cfg, env, run=healthy_run(), which=lambda b: "/bin/claude", proc_root=tmp_path)
     assert all(lvl == "ok" for lvl, _ in results)
+    # The standalone executable is no Python: its unit has no -P and needs none.
+    service.unit_path(env).write_text(service.render_unit(["/opt/rc-shepherd"], "/bin"))
+    frozen = doctor.checks(cfg, env, run=healthy_run(), which=lambda b: "/bin/claude", proc_root=tmp_path)
+    assert all(lvl == "ok" for lvl, _ in frozen)
     out = io.StringIO()
     assert doctor.report(results, out) == 0
     assert "✓ logged in to Claude" in out.getvalue() and "1 project(s) to serve" in out.getvalue()
@@ -222,7 +236,7 @@ def test_doctor_problems(load, env, projects, home, tmp_path):
     shared = tmp_path / "shared"
     shared.mkdir()
     shared.chmod(0o777)
-    unit = service.render_unit("/py", f"/bin:{shared}").replace('"-P" ', "")  # an older unit, with an unsafe PATH
+    unit = service.render_unit(PY, f"/bin:{shared}").replace('"-P" ', "")  # an older unit, with an unsafe PATH
     service.unit_path(env).write_text(unit)
     cfg = load(f"""
 [[project]]

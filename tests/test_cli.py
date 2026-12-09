@@ -295,3 +295,18 @@ def test_main_defaults_and_module_entry(env, monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         runpy.run_module("rc_shepherd", run_name="__main__")
     assert exc.value.code == 0 and f"rc-shepherd {__version__}" in capsys.readouterr().out
+
+
+def test_read_version(tmp_path):
+    from pathlib import Path
+
+    import rc_shepherd
+    copy = tmp_path / "copy"
+    root = tmp_path / "root"
+    root.write_text("1.2.3\n")
+    assert rc_shepherd.read_version((copy, root)) == "1.2.3"
+    copy.write_text("4.5.6\n")
+    assert rc_shepherd.read_version((copy, root)) == "4.5.6"
+    assert rc_shepherd.read_version((tmp_path / "none",)) == "unknown"
+    repo = Path(rc_shepherd.__file__).resolve().parents[2]
+    assert rc_shepherd.__version__ == (repo / ".version").read_text().strip()

@@ -37,11 +37,17 @@ Security = "https://github.com/kogeler/rc-shepherd/security/policy"
 [project.scripts]
 rc-shepherd = "rc_shepherd.cli:main"
 
+# The version lives in the root .version file; the wheel and the standalone executable
+# carry a copy as rc_shepherd/.version.
 [tool.hatch.version]
-path = "src/rc_shepherd/__init__.py"
+path = ".version"
+pattern = "^(?P<version>\\d+\\.\\d+\\.\\d+)$"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rc_shepherd"]
+
+[tool.hatch.build.targets.wheel.force-include]
+".version" = "rc_shepherd/.version"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

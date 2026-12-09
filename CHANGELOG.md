@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0
+
+- Standalone executables for Linux (`rc-shepherd-linux-amd64`, `rc-shepherd-linux-arm64`): one file with Python 3.14 inside, nothing else to install. Each GitHub release carries them with `SHA256SUMS.txt`. They need glibc 2.39 or newer (Ubuntu 24.04, Debian 13 or later). `install.sh` still installs from a clone, as before.
+- `service install` run from the standalone executable writes a unit that starts the executable itself, and `doctor` no longer asks such a unit for Python's `-P`. `status`, `reload` and `restart` recognize a supervisor started from it.
+- The version lives in the `.version` file at the repository root.
+- Releases: merging a raised `.version` into `main` publishes the GitHub release `vX.Y.Z` with the executables, after the full CI passes. A pull request that raises `.version` publishes its executables as a prerelease `vX.Y.Z-prN.gSHA`, replaced on every push and removed when the release is published.
+- CI: one required check, `CI result`, covers every job; jobs run on Ubuntu 26.04 (the executables are built on 24.04). New jobs check the version, lint the workflows (actionlint), review dependency changes, and build and smoke-test the executables on both architectures, also as a systemd user service. CodeQL moved into the CI workflow. Every job checks out without keeping credentials and has a time limit; Dependabot also updates the Python requirements, with a seven-day cooldown.
+
 ## 0.7.0
 
 Hardening after a security audit of 0.6.1 (pull request #1).

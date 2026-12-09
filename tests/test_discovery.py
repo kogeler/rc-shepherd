@@ -255,7 +255,10 @@ def test_is_supervisor(tmp_path):
     fake_proc(root, 11, ["/home/u/.local/bin/rc-shepherd", "run"], "/", 1)
     fake_proc(root, 12, ["rc-shepherd", "status"], "/", 1)
     fake_proc(root, 13, ["bash"], "/", 1)  # a reused pid
-    assert [procscan.is_supervisor(p, root) for p in (10, 11, 12, 13, 99)] == [True, True, True, False, False]
+    fake_proc(root, 14, ["/opt/rc-shepherd-linux-arm64", "run"], "/", 1)
+    fake_proc(root, 15, ["/opt/not-rc-shepherd", "run"], "/", 1)
+    assert [procscan.is_supervisor(p, root) for p in (10, 11, 12, 13, 14, 15, 99)] == [
+        True, True, True, False, True, False, False]
     assert not any(procscan.is_supervisor(p, root) for p in (None, True, "10", 0, -1))
 
 
