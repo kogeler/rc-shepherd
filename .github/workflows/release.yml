@@ -17,7 +17,7 @@ concurrency:
 jobs:
   release-state:
     name: Release state
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       required: ${{ steps.state.outputs.required }}
@@ -65,7 +65,7 @@ jobs:
     name: Publish the GitHub release
     needs: [release-state, ci]
     if: needs.ci.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write

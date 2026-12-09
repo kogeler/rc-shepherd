@@ -31,7 +31,7 @@ env:
 jobs:
   test:
     name: Tests (Python ${{ matrix.python }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -55,7 +55,7 @@ jobs:
 
   install:
     name: install.sh
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -90,7 +90,7 @@ jobs:
 
   security:
     name: Secrets and vulnerable packages
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -121,7 +121,7 @@ jobs:
 
   actionlint:
     name: Workflow lint
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -142,7 +142,7 @@ jobs:
   dependency-review:
     name: Dependency review
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       # A pull request from a fork gets no access to the dependency graph; the security
@@ -157,7 +157,7 @@ jobs:
     name: CodeQL (${{ matrix.language }})
     # Code scanning is free on public repositories only.
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       actions: read
@@ -182,7 +182,7 @@ jobs:
 
   version:
     name: Version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       candidate: ${{ steps.candidate.outputs.version }}
@@ -318,7 +318,7 @@ jobs:
     name: Publish pull request candidate
     needs: [version, standalone]
     if: needs.version.outputs.candidate != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -357,7 +357,7 @@ jobs:
     name: CI result
     if: always()
     needs: [test, install, security, actionlint, dependency-review, codeql, version, standalone]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Fail unless every job succeeded
