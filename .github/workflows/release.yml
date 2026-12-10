@@ -41,10 +41,13 @@ jobs:
             echo "required=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          tagged="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null || true)"
-          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "::error::tag $tag already points to $tagged"
-            exit 1
+          # On an error gh api prints the error body to stdout: test for the tag first.
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+            tagged="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)"
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $tag already points to $tagged"
+              exit 1
+            fi
           fi
           echo "::notice::$tag is not released yet: running the release gates"
           echo "required=true" >> "$GITHUB_OUTPUT"
