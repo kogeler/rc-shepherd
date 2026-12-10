@@ -1,11 +1,13 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 import os
 from pathlib import Path
 
 import pytest
 
-from conftest import fake_proc
-from rc_shepherd import procscan
-from rc_shepherd.discovery import (
+from conftest import fake_lock, fake_proc
+from rouseabout import procscan
+from rouseabout.discovery import (
     HOME_REASON,
     DiscoveryError,
     discover,
@@ -15,137 +17,112 @@ from rc_shepherd.discovery import (
 )
 
 
-def by_name(candidates):
-    return {c.name: (c.serve, c.reason) for c in candidates}
-
-
 def test_encode_project_path():
     assert encode_project_path("/home/u/projects/my-app") == "-home-u-projects-my-app"
     assert encode_project_path("/a/b.c_d") == "-a-b-c-d"
 
 
-def test_auto_discovery_reasons(load, projects, home, tmp_path):
+def untrusted(path):
+    return f"untrusted: run `rouseabout trust {path}` in a terminal"
+
+
+def states(candidates):
+    return {c.name: (c.state, c.reason) for c in candidates}
+
+
+def test_reasons(load, projects, home, tmp_path):
     projects.add("ok")
-    projects.add("untrusted", trust=False)
+    raw = projects.add("untrusted", trust=False)
     projects.add("no-entry", trust=None)
-    projects.add("empty", transcripts=False)
-    projects.add("old", age=40 * 86400)
+    projects.add("fresh", transcripts=False)  # trusted, never used: can be started
     projects.add("app-archive")
     projects.add("denied-by-path")
     (home / "projects" / ".hidden").mkdir()
-    (home / "projects" / "file.txt").write_text("x")
     projects.data[str(home / "projects" / "gone")] = {"hasTrustDialogAccepted": True}
-    projects.data[str(home / "projects" / "a" / "deep")] = {"hasTrustDialogAccepted": True}
     projects.data[str(tmp_path / "outside")] = {"hasTrustDialogAccepted": True}
     projects.write()
-    cfg = load('[discovery]\nactive_within = "30d"\ndeny = ["*-archive", "~/projects/denied-*"]\n')
-
-    result = by_name(discover(cfg))
-
-    # Only Claude's list counts by default: "no-entry" has no ~/.claude.json entry, "outside"
-    # is outside the home, and "deep" is served at any depth.
-    assert result == {
-        "ok": (True, "has Claude sessions"),
-        "untrusted": (False, "untrusted: run `claude` there once"),
-        "deep": (False, "missing directory"),
-        "empty": (False, "no Claude sessions"),
-        "old": (False, "inactive for 40d 0h"),
-        "app-archive": (False, "deny: *-archive"),
-        "denied-by-path": (False, "deny: ~/projects/denied-*"),
-        "gone": (False, "missing directory"),
+    cfg = load('[discovery]\ndeny = ["*-archive", "~/projects/denied-*"]\n')
+    # Only Claude's list counts by default: "no-entry" is not in ~/.claude.json, "outside" is outside the home.
+    assert states(discover(cfg, opened={home / "projects" / "ok"})) == {
+        "ok": ("open", "started"),
+        "untrusted": ("skip", untrusted(raw)),
+        "fresh": ("available", "available: rouseabout open fresh"),
+        "app-archive": ("skip", "deny: *-archive"),
+        "denied-by-path": ("skip", "deny: ~/projects/denied-*"),
+        "gone": ("skip", "missing directory"),
     }
+    candidate = next(c for c in discover(cfg) if c.name == "ok")
+    assert (candidate.serve, candidate.eligible, candidate.options) == (False, True, cfg.defaults)
 
 
-def test_allow_list_and_relaxed_requirements(load, projects, home):
+def test_allow_list_and_depth_scan(load, projects, home):
     projects.add("api")
-    projects.add("web", trust=None, transcripts=False)
+    web = projects.add("web", trust=None, transcripts=False)
     projects.add("misc")
-    cfg = load('[discovery]\nallow = ["api", "web"]\nrequire_trust = false\nrequire_history = false\n'
-               'roots = ["~/projects"]\ndepth = 1\n')  # a finite depth walks the root: finds "web"
-    assert by_name(discover(cfg)) == {
-        "api": (True, "has Claude sessions"),
-        "web": (True, "found under root"),
-        "misc": (False, "not in allow list"),
+    cfg = load('[discovery]\nallow = ["api", "web"]\nroots = ["~/projects"]\ndepth = 1\n')
+    # A finite depth walks the root: "web" is listed although Claude does not know it, and so is the
+    # root itself (min_depth = 0: it can be a project too).
+    assert states(discover(cfg)) == {
+        "api": ("available", "available: rouseabout open api"),
+        "web": ("skip", untrusted(web)),
+        "misc": ("skip", "not in allow list"),
+        "projects": ("skip", "not in allow list"),
     }
-
-
-def test_declared_projects_bypass_filters(load, projects, home, tmp_path):
-    outside = projects.add("tool", root=tmp_path / "elsewhere", transcripts=False)
-    projects.add("skipme")
-    untrusted = projects.add("raw", root=tmp_path / "elsewhere", trust=False)
-    cfg = load(f"""
-[discovery]
-deny = ["*"]
-[[project]]
-path = "{outside}"
-spawn = "worktree"
-[[project]]
-path = "~/projects/skipme"
-enabled = false
-[[project]]
-path = "{untrusted}"
-""")
-    candidates = {c.name: c for c in discover(cfg)}
-    assert candidates["tool"].serve and candidates["tool"].reason == "declared in config"
-    assert candidates["tool"].options.spawn == "worktree"
-    assert candidates["skipme"].reason == "disabled in config"
-    assert candidates["raw"].reason == "untrusted: run `claude` there once"
-
-
-def test_list_mode_ignores_roots(load, projects):
-    a = projects.add("a")
-    projects.add("b")
-    cfg = load(f'[discovery]\nmode = "list"\n[[project]]\npath = "{a}"\n')
-    assert by_name(discover(cfg)) == {"a": (True, "declared in config")}
 
 
 def test_depth_and_multiple_roots(load, projects, home, tmp_path):
     projects.add("x", root=home / "projects" / "team")
     projects.add("y", root=tmp_path / "srv")
     cfg = load(f'[discovery]\nroots = ["~/projects", "{tmp_path / "srv"}"]\ndepth = 2\n')
-    result = by_name(discover(cfg))
-    assert result["x"] == (True, "has Claude sessions") and result["y"][0]
-    assert result["team"] == (False, "untrusted: run `claude` there once")
-    cfg = load('[discovery]\ndepth = 1\n')
-    assert "x" not in by_name(discover(cfg))
+    result = states(discover(cfg))
+    assert result["x"][0] == "available" and result["y"][0] == "available"
+    assert result["team"] == ("skip", untrusted(home / "projects" / "team"))
+    assert "x" not in states(discover(load('[discovery]\ndepth = 1\n')))
 
 
-def test_default_serves_claude_projects_anywhere_in_home(load, projects, home, tmp_path):
+def test_min_depth_and_project_marker(load, projects, home):
+    root = home / "projects"
+    api = projects.add("api", root=root / "work")
+    projects.add("blog", root=root / "personal")
+    projects.add("notes", root=root / "personal")
+    (api / ".git").mkdir()
+    (root / "personal" / "blog" / ".git").write_text("gitdir: elsewhere")  # a worktree's .git is a file
+    for group in ("work", "personal"):  # trusted, with sessions: still never a candidate
+        projects.add(group, root=root)
+    cfg = load('[discovery]\nroots = ["~/projects"]\ndepth = 2\nmin_depth = 2\nproject_marker = ".git"\n')
+    assert states(discover(cfg)) == {"api": ("available", "available: rouseabout open api"),
+                                     "blog": ("available", "available: rouseabout open blog"),
+                                     "notes": ("skip", "no .git entry")}
+    cfg = load('[discovery]\nroots = ["~/projects"]\nmin_depth = 2\n')  # Claude's list, filtered the same way
+    assert set(states(discover(cfg))) == {"api", "blog", "notes"}
+    cfg = load('[discovery]\nroots = ["~/projects"]\ndepth = 2\n')  # the defaults keep every level
+    assert {"work", "personal", "notes"} <= set(states(discover(cfg)))
+
+
+def test_labels_and_the_hub_folder(load, projects, home, env):
+    projects.add("api", root=home / "projects" / "work")
+    projects.add("api", root=home / "projects" / "personal")
+    cfg = load("")
+    hub_dir = cfg.paths.hub_dir
+    projects.data[str(hub_dir)] = {"hasTrustDialogAccepted": True}  # never a project
+    projects.write()
+    hub_dir.mkdir(parents=True)
+    cfg = load('[discovery]\nroots = ["~"]\n')
+    assert sorted(c.label for c in discover(cfg)) == ["personal/api", "work/api"]
+    assert not any(c.path == hub_dir for c in discover(load(f'[discovery]\nroots = ["{hub_dir.parent}"]\n')))
+
+
+def test_default_roots_cover_the_home_folder(load, projects, home):
     projects.add("x", root=home / "projects" / "team")
     projects.add("y", root=home / "code")
-    projects.add("never-opened", trust=None, transcripts=False)
     worktree = projects.add("wt", root=home / "projects" / "team" / "x" / ".claude" / "worktrees")
     projects.add("cached", root=home / ".cache")
-    projects.data[str(home)] = {"hasTrustDialogAccepted": True}  # trusted, but no session there yet
-    projects.write()
-    result = by_name(discover(load("")))
-    assert result == {"x": (True, "has Claude sessions"), "y": (True, "has Claude sessions"),
-                      home.name: (False, HOME_REASON)}
-    assert worktree.is_dir()
-    # A narrower root and a depth limit are optional filters.
-    result = by_name(discover(load('[discovery]\nroots = ["~/projects"]\ndepth = 1\n')))
-    assert "x" not in result and "y" not in result and result["never-opened"][0] is False
-
-
-def test_a_root_is_served_like_a_project_but_never_the_home_folder(load, projects, home):
-    projects.add("x")
     projects.data[str(home)] = {"hasTrustDialogAccepted": True}
     projects.write()
-    transcripts = home / ".claude" / "projects" / encode_project_path(str(home))
-    transcripts.mkdir(parents=True)
-    (transcripts / "s.jsonl").write_text("{}")
-    # Even trusted with sessions, the home folder cannot host Remote Control: Claude Code
-    # never saves its trust. Declaring it does not help either.
-    result = by_name(discover(load(f'[[project]]\npath = "{home}"\n')))
-    assert result == {"x": (True, "has Claude sessions"), home.name: (False, HOME_REASON)}
-    projects_root = home / "projects"
-    projects.data[str(projects_root)] = {"hasTrustDialogAccepted": True}
-    projects.write()
-    hub = home / ".claude" / "projects" / encode_project_path(str(projects_root))
-    hub.mkdir(parents=True)
-    (hub / "s.jsonl").write_text("{}")
-    assert by_name(discover(load('[discovery]\nroots = ["~/projects"]\n')))["projects"] == (
-        True, "has Claude sessions")
+    assert states(discover(load(""))) == {"x": ("available", "available: rouseabout open x"),
+                                          "y": ("available", "available: rouseabout open y"),
+                                          home.name: ("skip", HOME_REASON)}
+    assert worktree.is_dir()
 
 
 def test_unreadable_root_is_skipped(load, projects, home, monkeypatch):
@@ -158,18 +135,18 @@ def test_unreadable_root_is_skipped(load, projects, home, monkeypatch):
         return real_iterdir(self)
 
     monkeypatch.setattr(Path, "iterdir", iterdir)
-    assert by_name(discover(load('[discovery]\nroots = ["~/projects"]\ndepth = 1\n'))) == {
-        "a": (True, "has Claude sessions")}
+    assert states(discover(load('[discovery]\nroots = ["~/projects"]\ndepth = 1\nmin_depth = 1\n'))) == {
+        "a": ("available", "available: rouseabout open a")}
 
 
-def test_max_servers_keeps_most_recent(load, projects):
-    projects.add("new", age=10)
-    projects.add("mid", age=100)
-    projects.add("older", age=1000)
-    cfg = load('[discovery]\nmax_servers = 2\n')
-    result = by_name(discover(cfg))
-    assert result["new"][0] and result["mid"][0]
-    assert result["older"] == (False, "max_servers (2) reached")
+def test_trust_helpers(load, projects, home):
+    from rouseabout.discovery import in_scope, is_trusted
+    a = projects.add("a")
+    cfg = load('[discovery]\nroots = ["~/projects"]\ndepth = 1\n')
+    assert is_trusted(cfg, a) and not is_trusted(cfg, home / "x")
+    assert in_scope(cfg, a) and not in_scope(cfg, home / "projects" / "a" / "b")
+    (home / ".claude.json").unlink()
+    assert not is_trusted(cfg, a)
 
 
 def test_last_activity_ignores_vanished_files(load, projects, monkeypatch):
@@ -249,17 +226,32 @@ def test_mem_available(tmp_path):
     assert procscan.mem_available(tmp_path) is None
 
 
-def test_is_supervisor(tmp_path):
+def test_lock_holder(tmp_path):
+    import fcntl
+    lock = tmp_path / "supervisor.lock"
+    assert procscan.lock_holder(lock) is None  # no file
+    lock.write_text("")
+    assert procscan.lock_holder(lock) is None  # nobody holds it
+    fd = os.open(lock, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        assert procscan.lock_holder(lock) == os.getpid()  # the real /proc/locks
+    finally:
+        os.close(fd)
+    assert procscan.lock_holder(lock) is None
     root = tmp_path / "proc"
-    fake_proc(root, 10, ["/venv/bin/python3", "-m", "rc_shepherd", "run"], "/", 1)
-    fake_proc(root, 11, ["/home/u/.local/bin/rc-shepherd", "run"], "/", 1)
-    fake_proc(root, 12, ["rc-shepherd", "status"], "/", 1)
-    fake_proc(root, 13, ["bash"], "/", 1)  # a reused pid
-    fake_proc(root, 14, ["/opt/rc-shepherd-linux-arm64", "run"], "/", 1)
-    fake_proc(root, 15, ["/opt/not-rc-shepherd", "run"], "/", 1)
-    assert [procscan.is_supervisor(p, root) for p in (10, 11, 12, 13, 14, 15, 99)] == [
-        True, True, True, False, True, False, False]
-    assert not any(procscan.is_supervisor(p, root) for p in (None, True, "10", 0, -1))
+    root.mkdir()
+    fake_lock(root, lock, 4242)
+    assert procscan.lock_holder(lock, root) == 4242
+    other = tmp_path / "other.lock"
+    other.write_text("")
+    assert procscan.lock_holder(other, root) is None
+    info = os.stat(lock)
+    where = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    (root / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE x {where} 0 EOF\n")
+    assert procscan.lock_holder(lock, root) is None
+    (root / "locks").write_text(f"1: -> FLOCK  ADVISORY  WRITE 7 {where} 0 EOF\n")  # a waiter
+    assert procscan.lock_holder(lock, root) is None
 
 
 def test_children_of(tmp_path):
@@ -279,3 +271,67 @@ def test_cwd_of(tmp_path):
     fake_proc(root, 10, ["claude"], "/srv/app", 1)
     assert procscan.cwd_of(10, root) == "/srv/app"
     assert procscan.cwd_of(11, root) is None
+
+
+def test_memory_of(tmp_path):
+    proc = tmp_path / "proc"
+    fake_proc(proc, 10, ["claude", "remote-control"], "/p", 1)
+    (proc / "10" / "smaps_rollup").write_text("Rss: 300 kB\nPss: 200 kB\n")
+    fake_proc(proc, 11, ["claude"], "/p", 10)
+    (proc / "11" / "status").write_text("VmRSS: 100 kB\n")
+    fake_proc(proc, 12, ["bash"], "/p", 11)  # nothing readable: not counted
+    (proc / "12" / "smaps_rollup").write_text("Pss: lots\n")
+    (proc / "12" / "status").write_text("Name: bash\n")
+    fake_proc(proc, 15, ["loop"], "/p", 16)  # a pid reused while scanning can make a loop
+    fake_proc(proc, 16, ["loop"], "/p", 15)
+    (proc / "16" / "smaps_rollup").write_text("Pss: 1 kB\n")
+    fake_proc(proc, 13, ["other"], "/p", 1)
+    (proc / "13" / "smaps_rollup").write_text("Pss: 999 kB\n")
+    (proc / "14").mkdir()  # gone while scanning
+    (proc / "self").mkdir()
+    assert procscan.memory_of(10, proc) == 300 * 1024
+    assert procscan.memory_of(12, proc) is None
+    assert procscan.memory_of(99, proc) is None
+    assert procscan.memory_of(15, proc) == 1024
+    # What a server started that left its tree (found by its mark) counts too, with its own children.
+    fake_proc(proc, 20, ["npm", "run", "dev"], "/p", 1)
+    (proc / "20" / "status").write_text("VmRSS: 50 kB\n")
+    fake_proc(proc, 21, ["node"], "/p", 20)
+    (proc / "21" / "status").write_text("VmRSS: 25 kB\n")
+    assert procscan.memory_of(10, proc, also=[20, 11]) == (300 + 50 + 25) * 1024
+
+
+def test_symbolic_links_follow_the_rules_of_their_target(load, projects, home, tmp_path):
+    """The server runs in the folder a link leads to: a link cannot make an excluded folder a project."""
+    root = home / "projects"
+    secret = projects.add("secret", root=home / "private")
+    (root / "alias").symlink_to(secret)
+    projects.data[str(root / "alias")] = {"hasTrustDialogAccepted": True}  # trusted under the link's name
+    (root / "loop").symlink_to(root)  # walked once, however deep the scan goes
+    projects.write()
+    cfg = load('[discovery]\nroots = ["~/projects", "~/private"]\ndepth = 3\nmin_depth = 1\n'
+               'deny = ["~/private/*"]\n')
+    result = states(discover(cfg))
+    assert result["alias"] == ("skip", f"a symbolic link to {secret}: deny: ~/private/*")
+    assert result["secret"] == ("skip", "deny: ~/private/*")
+    cfg = load('[discovery]\nroots = ["~/projects"]\ndepth = 1\nmin_depth = 1\nallow = ["alias"]\n')
+    assert states(discover(cfg))["alias"] == ("skip", "not in allow list")  # its target is not allowed
+    # rouseabout's own folders, also through a link, and the runtime folder too.
+    cfg.paths.state_file.parent.mkdir(parents=True)
+    (root / "state").symlink_to(cfg.paths.state_file.parent)
+    projects.data[str(cfg.paths.state_file.parent)] = {"hasTrustDialogAccepted": True}
+    projects.write()
+    cfg = load('[discovery]\nroots = ["~/projects", "/"]\ndepth = 0\n')
+    found = {c.path for c in discover(cfg)}
+    assert cfg.paths.state_file.parent not in found and root / "alias" in found  # trusted, below "/"
+    assert states(discover(load('[discovery]\nroots = ["~/projects"]\ndepth = 1\nmin_depth = 1\n')))[
+        "state"][1].endswith("rouseabout's own folder")
+
+
+def test_claude_json_without_projects(load, home):
+    (home / ".claude.json").write_text("{}")  # Claude Code trusts no folder yet
+    assert discover(load("")) == []
+    for broken, message in (("[]", "is not a JSON object"), ('{"projects": []}', "has a broken projects table")):
+        (home / ".claude.json").write_text(broken)
+        with pytest.raises(DiscoveryError, match=message):
+            discover(load(""))

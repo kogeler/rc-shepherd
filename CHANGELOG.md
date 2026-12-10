@@ -1,80 +1,40 @@
 # Changelog
 
+## 0.9.0
+
+rouseabout runs one Remote Control server all the time, the hub, and starts the projects' servers only on request.
+
+- The hub: a server that rouseabout always runs, in its own read-only folder (`~/.local/state/rouseabout/hub`, rewritten at every start, anything else in it removed) with its own Claude configuration (`CLAUDE_CONFIG_DIR`: its own login, none of your settings, hooks, plugins or MCP servers). Its sessions may only use four tools of an MCP server that the supervisor runs on `127.0.0.1` (`list_projects`, `start_session`, `list_sessions`, `stop_session`): they run with `dontAsk` and a settings file that denies every other tool Claude Code reports (no shell, no file access outside the hub folder, no web), disables hooks and bypass mode, and turns claude.ai connectors off. The MCP server needs a token given to the hub alone and refuses foreign `Host` and `Origin` headers.
+- Projects: any folder below the `roots` that Claude Code trusts can be started, by name (`api`, or `work/api` when two projects share a name), without Claude history. A started project closes after `idle_stop` (default 4 hours) without activity and survives a service restart. `max_servers` counts running servers, the hub included, and makes room by closing the started project idle longest.
+- Commands: `login` (once: logs the hub in, in its own configuration, and has you enable Remote Control in your own configuration if you never did: Claude Code runs once in an empty folder of rouseabout's own and you answer its questions yourself; a hub that already runs is left alone when there is nothing to do), `open` and `close` (what the hub does, over SSH), `trust` (runs `claude` in a folder so that you accept its trust prompt; it never writes `~/.claude.json`).
+- Discovery: `min_depth` and `project_marker` (e.g. `".git"`) for layouts such as `~/projects/{work,personal}/<project>`.
+- Nothing a server starts escapes the supervisor: every server is marked in its environment with the state folder and an id of its start, inherited by its Claude sessions, their commands (which Claude Code runs in process sessions of their own) and what those leave in the background; whatever a server that is gone left is stopped, also what a supervisor killed outright left (at the next start). One supervisor per state folder: a second one exits with code 75. `service uninstall --purge` also removes the hub's folder and login.
+- Claude Code is found the same way everywhere (servers, the hub, `login`, `trust`, `doctor`): in the service's `PATH`, then in its installers' places (`~/.local/bin`, `~/.claude/local`), and run by its absolute path; a file that another user owns or can write to is refused. `status`, `doctor` and the hub's `list_sessions` show which one runs and its version; `doctor` warns when the service would run another one than your shell, and every error says where it looked and what to do. Updates are noticed also when the installer replaces the file in place.
+- The service is a systemd notify unit with a watchdog: a hung supervisor is restarted. It is ready as soon as it takes requests, and pings the watchdog during long waits too.
+- `list` shows `open`, `avail` or `skip` for each project; `status` shows the memory of each server and its sessions; `doctor` checks both logins and the hub folder, reports the memory used, and warns when two projects would show the same name in the app. `restart` takes the same names as `open`; an ambiguous one is an error.
+- `create_session = false` passes `--no-create-session-in-dir`. A server is idle (for `restart_on_update = "idle"` and `idle_stop`) only once nothing happened since it started and nothing its sessions started still runs (a session's own MCP servers do not count).
+- Claude Code reads a `--settings` file once: `status` flags a server whose file changed since it started, `open` and `start_session` report it, and `reload --apply` restarts it.
+- The hub's files have one writer at a time: the supervisor while it prepares or runs the hub, `login` while it sets it up. The hub does not start without its four MCP tools, nor when Claude Code changed on disk while its tools were checked. A Remote Control started by hand in its folder is never taken for the hub; in a project's folder, `status`, `open`, `close`, `restart` and the hub's tools say what it is.
+- `open` and `close` wait until the supervisor has handled their request; a request nobody handled within 5 minutes is dropped, and an unknown one never restarts anything. The CLI signals only the pid that holds the supervisor's lock. `max_servers` also holds after a restart and when lowered.
+- A project's server is started only after a fresh discovery; a folder reached through a symbolic link must pass the rules as the folder it leads to too. Names mean the same from any folder. `[defaults].env` may set `CLAUDE_CONFIG_DIR` (discovery, idle checks, `trust` and `login` follow it) but not rouseabout's or systemd's variables; `settings` and `claude_bin` must be absolute (or a command name); `--config` must name an existing file, and is also taken after the command.
+- Robustness: a configuration that cannot be read keeps the previous one on reload; durations must be finite; the restart delay no longer overflows after days of failures; signal handlers only set flags; systemd's start and stop timeouts are extended while servers stop; a refused MCP request closes its connection, idle connections time out and their number is bounded; `uninstall --purge` removes nothing while a supervisor runs; `install.sh --uninstall` leaves another installation's unit and the hub's data alone, and its purge also removes the runtime state. The release check also compares a raised version with the latest published one.
+
 ## 0.8.0
 
-- Standalone executables for Linux (`rc-shepherd-linux-amd64`, `rc-shepherd-linux-arm64`): one file with Python 3.14 inside, nothing else to install. Each GitHub release carries them with `SHA256SUMS.txt`. They need glibc 2.39 or newer (Ubuntu 24.04, Debian 13 or later). `install.sh` still installs from a clone, as before.
-- `service install` run from the standalone executable writes a unit that starts the executable itself, and `doctor` no longer asks such a unit for Python's `-P`. `status`, `reload` and `restart` recognize a supervisor started from it.
+- Standalone executables for Linux (`rouseabout-linux-amd64`, `rouseabout-linux-arm64`): one file with Python 3.14 inside, nothing else to install. Each GitHub release carries them with `SHA256SUMS.txt`. They need glibc 2.39 or newer (Ubuntu 24.04, Debian 13 or later). `install.sh` installs from a clone.
+- `service install` run from the standalone executable writes a unit that starts the executable itself. `status`, `reload` and `restart` recognize a supervisor started from it.
 - The version lives in the `.version` file at the repository root.
 - Releases: merging a raised `.version` into `main` publishes the GitHub release `vX.Y.Z` with the executables, after the full CI passes. A pull request that raises `.version` publishes its executables as a prerelease `vX.Y.Z-prN.gSHA`, replaced on every push and removed when the release is published.
-- CI: one required check, `CI result`, covers every job; jobs run on Ubuntu 26.04 (the executables are built on 24.04). New jobs check the version, lint the workflows (actionlint), review dependency changes, and build and smoke-test the executables on both architectures, also as a systemd user service. CodeQL moved into the CI workflow. Every job checks out without keeping credentials and has a time limit; Dependabot also updates the Python requirements, with a seven-day cooldown.
+- CI: one required check, `CI result`, covers every job; jobs run on Ubuntu 26.04 (the executables are built on 24.04). Jobs check the version, lint the workflows (actionlint), review dependency changes, run CodeQL, and build and smoke-test the executables on both architectures, also as a systemd user service. Every job checks out without keeping credentials and has a time limit; Dependabot updates the actions and the Python requirements, with a seven-day cooldown.
 
 ## 0.7.0
 
-Hardening after a security audit of 0.6.1 (pull request #1).
+Hardening.
 
-- The service runs Python with `-P`: a module in the home folder (the unit's working folder) can no longer replace one that rc-shepherd imports. `doctor` reports a unit written without it: run `rc-shepherd service install` again to update it.
+- The service runs Python with `-P`: a module in the home folder (the unit's working folder) cannot replace one that rouseabout imports.
 - `extra_args` accept only flags that cannot change permissions or what sessions load (`--verbose`, `--debug`, `--debug-file`, `--remote-control-session-name-prefix`, `--[no-]create-session-in-dir`); any other flag, such as `--permission-mode` or `--settings`, needs `allow_bypass = true`.
 - `doctor` warns about `extra_args`, `env` (variable names only), `settings`, `on_failure` and a custom `claude_bin`.
-- `env` values are no longer shown: `config show`, `list --json`, `status --json` and the state file give `<hidden>` instead.
+- `env` values are never shown: `config show`, `list --json`, `status --json` and the state file give `<hidden>` instead.
 - `service install` and `doctor` warn when the service's `PATH` (or one set in `env`) has an empty or relative entry, or a folder that another user owns or can write to.
-- `install.sh` runs from a checkout only: installing from GitHub without one (`curl | sh`) and `--ref` are gone. It installs the build backend from `requirements/build.txt` (exact versions, checked by hash, wheels only) and builds without fetching anything else. Development and CI use `requirements/dev.txt` and `requirements/ci.txt` the same way.
-- No longer published on PyPI: install from a clone. The release workflow is gone, and the links point to this repository.
-- README: animated terminal demo; repository link preview image (`docs/assets/`).
-
-## 0.6.1
-
-- Published on PyPI: `pipx install rc-shepherd` or `uv tool install rc-shepherd`.
-- README: clearer introduction, badges, and absolute links so that it renders on PyPI; PyPI metadata (project links, classifiers); issue and pull request templates.
-
-## 0.6.0
-
-- Claude Code updates: a server restarts on the new version once its sessions are idle (no running command, no transcript change for `idle_after`, default 30 minutes). Before, it waited for a server without sessions, which never happens: every server keeps a session open in its folder.
-- `service logs` shows only rc-shepherd's own lines; `--all` adds what the sessions' programs log (`sudo`, `docker`…). New units log as `rc-shepherd`.
-
-## 0.5.3
-
-- A root folder (such as `~/projects`) is served like any project when Claude Code trusts it and it has sessions; the option that controlled it in 0.5.0 to 0.5.2 is gone.
-
-## 0.5.2
-
-- The home folder is never served, and `list` says why: Claude Code never saves the trust of the home folder, so `claude remote-control` refuses to run there. 0.5.1 wrongly documented that it would be served. For sessions not tied to one project, use a trusted folder such as `~/hub`.
-
-## 0.5.1
-
-- Tried to serve the home folder by default (see 0.5.2).
-
-## 0.5.0
-
-- Discovery follows Claude Code by default: every trusted project with sessions anywhere in the home folder is served (`roots = ["~"]`, `depth = 0` for any depth). `roots` and `depth` are now optional filters; folders inside hidden ones (such as `.claude/worktrees`) are never served. **Behaviour change**: with the default settings, projects outside `~/projects` or deeper than one level are now served too; set `roots = ["~/projects"]` and `depth = 1` to keep the previous behaviour.
-- With the default `depth = 0`, roots are no longer walked every minute: only Claude's own project list is read.
-
-## 0.4.1
-
-- `install.sh` always reinstalls: running it again, or with `--ref`, now installs that commit even when the version number did not change (pip kept the installed copy).
-
-## 0.4.0
-
-- `install.sh`: one-line install (`curl ... | sh`) into a dedicated virtual environment, with upgrade, `--uninstall` and `--purge`; installs bash completion and offers to install or restart the service.
-- Missing or expired Claude login: detected from the server output, reported in `status` and `doctor`, retried at the longest delay, and `on_failure` runs at once (`{reason}` is `login`).
-- Claude Code updates: servers still on the previous version are flagged in `status` and `doctor`; with `restart_on_update = "idle"` (default) each one restarts on the new version once it has no session.
-- `service uninstall --purge [--yes]` also removes the configuration and the runtime state.
-- `completion bash|zsh` prints a shell completion script (project names for `restart`).
-- Tagged releases on GitHub (wheel, sdist, `SHA256SUMS`, `install.sh`), ready for PyPI trusted publishing.
-- Security: the state folder must be a private folder owned by you (without `XDG_RUNTIME_DIR` it is now `/tmp/rc-shepherd-<uid>`, one level only), the CLI only signals a live rc-shepherd pid, `%` and `$` are escaped in the systemd unit, bash completion never expands project names, and `install.sh` does nothing if its download is cut short. CodeQL and `SECURITY.md` added.
-
-## 0.3.0
-
-- Project named rc-shepherd (command, package, service, config and state paths); not affiliated with Anthropic.
-
-## 0.2.0
-
-- Package with an `rc-shepherd` entry point (no runtime dependencies).
-- Configuration: discovery modes (`auto` / `list`), several roots and depth, allow/deny globs, recent activity filter, `max_servers`, per-project options (`permission_mode`, `spawn`, `capacity`, `settings`, `chrome`, `name_template`, `extra_args`, `env`), memory guard, `on_failure` hook, JSON logs.
-- `bypassPermissions` requires `allow_bypass = true`.
-- Hot reload with `reload`; option changes apply on the next restart, or immediately with `reload --apply`.
-- New commands: `enable`, `disable`, `config show|check|init`, `doctor`, `service install|uninstall|status|logs`, `restart --all`, `run --dry-run`, `--json` output.
-- An invalid configuration exits with code 78 so systemd does not restart in a loop.
-
-## 0.1.0
-
-- First supervisor: one `claude remote-control` per project with Claude sessions, restart with backoff, manual servers left alone.
+- `install.sh` runs from a checkout only. It installs the build backend from `requirements/build.txt` (exact versions, checked by hash, wheels only) and builds without fetching anything else. Development and CI use `requirements/dev.txt` and `requirements/ci.txt` the same way.
+- README: animated terminal demo; repository link preview image (`doc/assets/`).

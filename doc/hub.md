@@ -1,0 +1,44 @@
+# The hub
+
+The hub is one Remote Control server that rouseabout always runs. In the Claude app it is the environment named `hub` (`[hub] name`). Its sessions do one thing: start, track and stop the other projects' servers.
+
+## Its tools
+
+Four tools of an MCP server that the supervisor runs on `127.0.0.1`:
+
+| Tool | What it does |
+| --- | --- |
+| `list_projects` | The projects that can be started, the running ones (also one served by a Remote Control started by hand), and the ones that cannot be started, with the reason (an untrusted one says to run `rouseabout trust <path>`) |
+| `start_session` | Starts a project's server, named as in `list_projects` (`api`, `work/api`) or by path, waits until it is up and returns the environment name to pick in the app (the name the server runs with); a server whose settings file changed since it started is reported, not "ready" |
+| `list_sessions` | The running servers: environment name, state, memory, idle time, when a started one closes, and the Claude Code version each one runs (an older one until it restarts after an update) |
+| `stop_session` | Stops a started project; refused while its sessions work, unless `force`. A server started by hand is left running: the project is only forgotten |
+
+The hub can only name a project that discovery lists: never an arbitrary folder. The supervisor checks every request against discovery itself, and refuses to stop the hub.
+
+## How it is locked down
+
+With Claude Code's own options. The systemd unit itself is not sandboxed: the projects the hub starts keep your normal rights.
+
+- **Its folder** is `~/.local/state/rouseabout/hub`, owned by rouseabout and read-only. It holds two files, rewritten at every start: `CLAUDE.md` (its instructions) and `.mcp.json` (the MCP server, with its URL and token taken from the environment). Anything else found there is removed before the hub starts (and logged): Claude Code would load settings, skills or instructions from it. The folder must be a real folder of yours, not a symbolic link.
+- **Its own Claude configuration**, `CLAUDE_CONFIG_DIR=~/.local/state/rouseabout/claude`: its own login (`rouseabout login`), and none of your settings, allow rules, hooks, plugins, skills or MCP servers. rouseabout records the trust of the hub folder there; it never writes your `~/.claude.json`.
+- **Only four tools.** Its sessions run with `--permission-mode dontAsk` and a settings file written by the supervisor outside the hub folder. Before each start, the supervisor asks this Claude Code which tools a session gets (a print-mode session in the hub's folder, with its configuration and MCP server, killed as soon as it reports them: about 0.2 s), then denies every one but `Read`, `EndConversation` (which no rule removes) and the four MCP tools, and checks the result again: if another tool would remain, or one of the four MCP tools is missing, the hub does not start. If Claude Code changed on disk while it was checked (an update in place), the check runs again. A deny rule wins over any allow rule, in every mode. `Read` stays because Claude Code loads `CLAUDE.md` only while it is allowed; `dontAsk` refuses any read outside the hub folder.
+- **Nothing else loads.** Hooks and bypass mode are disabled, claude.ai connectors are off, and MCP tools are loaded up front (no tool search).
+- **The MCP server** listens on `127.0.0.1` only. Every request needs a token generated at every start, kept in memory and given to the hub's server (and its tool checks) alone; requests with another `Host` or `Origin` are refused, and so is their connection. A connection silent for 30 s is closed, and at most 64 are open at once.
+- **Its files have one writer at a time**: the supervisor while it prepares or runs the hub, `rouseabout login` while it sets the hub up (`hub.lock`). A running hub's folder and settings are never rewritten under it; a second supervisor with another runtime folder does not start this hub.
+
+See [Security](security.md) for what this protects against, and what it does not.
+
+## Its lifecycle
+
+- The supervisor starts the MCP server, then the hub, and restarts it with backoff if it exits. If the MCP server cannot listen (`[hub] port` taken), the hub waits and both are tried again; a changed `port` applies when the service restarts.
+- Before each start it rewrites the hub folder and settings and checks the hub's login (`claude auth status` with its configuration). Without a login, or with Remote Control not yet enabled in its configuration, the hub waits, and `status`, `doctor` and the logs say `rouseabout login`. While `login` holds the hub's files, the hub waits for it (an ordinary retry).
+- A `.claude.json` in the hub's configuration that cannot be read as JSON is left as it is (it holds the answer to "Enable Remote Control?"), and the hub does not start until it is fixed or removed.
+- A Remote Control you start by hand in the hub's folder is never taken for the hub: it has none of its restrictions. `doctor` warns about it.
+- `rouseabout restart hub` restarts it (`hub` always names the hub; a project called `hub` gets a longer name, such as `projects/hub`). It never closes for being idle and is never closed to make room under `max_servers`; it counts towards it.
+
+## Started projects
+
+- A started project closes after `idle_stop` (default 4 hours) without activity: nothing its sessions started still running (a command, or what one left in the background), no change in its transcripts since it started or was last asked for. Asking again with `start_session` resets the timer, and starts at once a server that waits to be restarted.
+- Started projects survive a service restart (they are listed in `$XDG_RUNTIME_DIR/rouseabout/open.json`), not a reboot.
+- With `max_servers`, starting one more closes the started project idle longest (at least `idle_after`), or is refused.
+- A project that stops being eligible (no longer trusted, removed, filtered out) is closed at the next discovery.

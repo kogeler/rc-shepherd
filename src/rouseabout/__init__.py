@@ -1,4 +1,6 @@
-"""Keep Claude Code Remote Control servers alive for your projects."""
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+"""Start any of your Claude Code projects from the Claude app: the hub and the servers it starts."""
 
 from pathlib import Path
 

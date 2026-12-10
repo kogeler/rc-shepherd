@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 # Development tools (tests, coverage, lint) plus the build backend.
 -r build.in
 # hatchling needs it for `pip install --no-build-isolation -e .`

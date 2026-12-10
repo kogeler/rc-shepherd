@@ -1,6 +1,8 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 """Animated terminal demo for the README: an SVG animated with CSS only.
 
-Usage: python3 docs/assets/src/make_demo.py docs/assets/demo.svg
+Usage: python3 doc/assets/src/make_demo.py doc/assets/demo.svg
 """
 
 import html
@@ -19,22 +21,27 @@ TYPE_DELAY, OUTPUT_DELAY, HOLD = 0.045, 0.18, 4.0
 # ("cmd", text): a typed command; ("out", text, [(start, end, color)]): an output line;
 # ("pause", seconds).
 SCRIPT = [
-    ("cmd", "sh rc-shepherd/install.sh --no-service"),
-    ("out", "installed rc-shepherd 0.7.0: ~/.local/bin/rc-shepherd", []),
+    ("cmd", "sh rouseabout/install.sh --no-service"),
+    ("out", "installed rouseabout 0.9.0: ~/.local/bin/rouseabout", []),
     ("pause", 0.6),
-    ("cmd", "rc-shepherd service install"),
-    ("out", "wrote ~/.config/systemd/user/rc-shepherd.service", []),
+    ("cmd", "rouseabout login"),
+    ("out", "the hub is logged in", []),
+    ("pause", 0.4),
+    ("cmd", "rouseabout service install"),
     ("out", "service installed and started", []),
     ("pause", 0.6),
-    ("cmd", "rc-shepherd list"),
-    ("out", "serve  ~/code/api   (has Claude sessions)", [(0, 5, GREEN)]),
-    ("out", "serve  ~/code/web   (has Claude sessions)", [(0, 5, GREEN)]),
-    ("out", "skip   ~/code/demo  (untrusted: run `claude` there once)", [(0, 4, DIM), (20, 57, DIM)]),
+    ("cmd", "rouseabout list"),
+    ("out", "avail  ~/code/api   (available: rouseabout open api)", [(0, 5, GREEN)]),
+    ("out", "avail  ~/code/web   (available: rouseabout open web)", [(0, 5, GREEN)]),
+    ("out", "skip   ~/code/demo  (untrusted: rouseabout trust ~/code/demo)", [(0, 4, DIM), (20, 61, DIM)]),
     ("pause", 0.6),
-    ("cmd", "rc-shepherd status"),
-    ("out", "supervisor pid 2731 · config ~/.config/rc-shepherd/config.toml", [(0, 64, DIM)]),
-    ("out", "api        · running · pid 2733 · up 12s · 0 restart(s)", [(13, 20, GREEN), (20, 56, DIM)]),
-    ("out", "web        · running · pid 2735 · up 12s · 0 restart(s)", [(13, 20, GREEN), (20, 56, DIM)]),
+    ("cmd", "rouseabout open api"),
+    ("out", 'opened api as "api": pick it in the Claude app', []),
+    ("pause", 0.6),
+    ("cmd", "rouseabout status"),
+    ("out", "supervisor pid 2731 · config ~/.config/rouseabout/config.toml", [(0, 61, DIM)]),
+    ("out", "hub        · running · pid 2733 · up 40s · 182 MiB · hub", [(13, 20, GREEN), (20, 56, DIM)]),
+    ("out", "api        · running · pid 2741 · up 6s · 296 MiB · started", [(13, 20, GREEN), (20, 59, DIM)]),
 ]
 
 
@@ -98,11 +105,13 @@ def render():
     width = int(PAD * 2 + CHAR_WIDTH * COLUMNS)
     height = int(TOP + len(events) * LINE_HEIGHT + PAD)
     font = 'ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace'
-    label = "rc-shepherd demo: install from a clone, install the service, list projects, show status"
+    label = "rouseabout demo: install from a clone, log the hub in, install the service, list projects, start one, " \
+            "show status"
     still = "@media (prefers-reduced-motion: reduce){*{animation:none!important;opacity:1!important}" \
             "clipPath rect{width:100%!important}}"
     lights = "".join(f'<circle cx="{x}" cy="16" r="6" fill="#3a404b"/>' for x in (20, 40, 60))
     return "\n".join([
+        "<!-- Copyright (c) 2026 kogeler · SPDX-License-Identifier: MIT -->",
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-label="{label}">',
         f"<style>text{{font:{FONT_SIZE}px {font};white-space:pre}}",

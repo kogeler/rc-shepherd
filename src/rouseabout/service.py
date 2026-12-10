@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 """systemd user service management."""
 
 from __future__ import annotations
@@ -12,11 +14,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-UNIT_NAME = "rc-shepherd.service"
-IDENTIFIER = "rc-shepherd"
-# Units written before 0.6.0 log as "python3". Sessions run inside the unit too: their own
-# programs (sudo, docker...) log under other names, which `service logs` leaves out.
-OWN_IDENTIFIERS = (IDENTIFIER, "python3")
+UNIT_NAME = "rouseabout.service"
+IDENTIFIER = "rouseabout"
+# Sessions run inside the unit too: their own programs (sudo, docker...) log under other
+# names, which `service logs` leaves out.
+OWN_IDENTIFIERS = (IDENTIFIER,)
 CONFIG_EXIT = 78  # EX_CONFIG: systemd must not restart on an invalid configuration
 
 
@@ -96,13 +98,24 @@ def unit_path(env: dict[str, str]) -> Path:
     return Path(base) / "systemd" / "user" / UNIT_NAME
 
 
+def installed_path(env: dict[str, str]) -> str | None:
+    """The PATH of the installed unit (where the service looks Claude Code up), or None."""
+    try:
+        return unit_path_env(unit_path(env).read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
 def own_command(python: str = sys.executable, frozen: bool = getattr(sys, "frozen", False)) -> list[str]:
-    """How the service starts this rc-shepherd: the standalone executable itself, or Python."""
+    """How the service starts this rouseabout: the standalone executable itself, or Python."""
     if frozen:
         return [python]
     # -P: with -m, Python would put the working folder (%h) first in sys.path, so a stray
-    # ~/json.py or ~/rc_shepherd/ would be imported into the supervisor.
-    return [python, "-P", "-m", "rc_shepherd"]
+    # ~/json.py or ~/rouseabout/ would be imported into the supervisor.
+    return [python, "-P", "-m", "rouseabout"]
+
+
+WATCHDOG_SEC = 120
 
 
 def render_unit(command: list[str], path_env: str, config: Path | None = None) -> str:
@@ -112,13 +125,18 @@ def render_unit(command: list[str], path_env: str, config: Path | None = None) -
     exec_start.append("run")
     return "\n".join([
         "[Unit]",
-        "Description=rc-shepherd: keep Claude Code Remote Control servers alive",
+        "Description=rouseabout: the hub and the Claude Code Remote Control servers it starts",
         "After=network-online.target",
         "Wants=network-online.target",
         "StartLimitIntervalSec=0",
         "",
         "[Service]",
-        "Type=simple",
+        # The supervisor reports readiness and then pings the watchdog every second: a hung
+        # supervisor is restarted with its servers. `all`: the standalone executable's Python
+        # runs as a child of its one-file bootloader, which is the main process.
+        "Type=notify",
+        "NotifyAccess=all",
+        f"WatchdogSec={WATCHDOG_SEC}",
         "WorkingDirectory=%h",
         f"Environment={_quote('PATH=' + path_env)}",
         "Environment=PYTHONUNBUFFERED=1",
@@ -188,25 +206,38 @@ def install(env: dict[str, str], out, run=subprocess.run, command: list[str] | N
 
 def uninstall(env: dict[str, str], out, run=subprocess.run,
               cgroup_file: Path = Path("/proc/self/cgroup")) -> int:
+    """Stop, disable and remove the unit; 1 when systemctl failed (the service may still run)."""
     inside = inside_unit(cgroup_file)
-    _systemctl(run, "disable", UNIT_NAME) if inside else _systemctl(run, "disable", "--now", UNIT_NAME)
     target = unit_path(env)
+    if not inside and not target.exists():
+        print("the service is not installed", file=out)
+        return 0
+    failed = _systemctl(run, "disable", UNIT_NAME) if inside else _systemctl(run, "disable", "--now", UNIT_NAME)
+    if failed:
+        print("systemctl disable failed: the service may still run (rouseabout service status)", file=out)
     if target.exists():
         target.unlink()
         print(f"removed {target}", file=out)
-    _systemctl(run, "daemon-reload")
+    if _systemctl(run, "daemon-reload"):
+        print("systemctl daemon-reload failed", file=out)
+        failed = 1
     if inside:
         print("service uninstalled; stopping it now: this session is served by it and will end",
               file=out, flush=True)
-        return _systemctl(run, "--no-block", "stop", UNIT_NAME)
+        return _systemctl(run, "--no-block", "stop", UNIT_NAME) or (1 if failed else 0)
     print("service uninstalled", file=out)
-    return 0
+    return 1 if failed else 0
 
 
 def purge(folders: list[Path], out) -> None:
     """Remove the folders that exist (`uninstall --purge`)."""
     for folder in folders:
-        if folder.exists():
+        if folder.is_symlink():  # e.g. a configuration kept in a dotfiles repository: only the link goes
+            folder.unlink()
+            print(f"removed {folder} (a symbolic link: what it points to is kept)", file=out)
+        elif folder.exists():
+            for parent, _dirs, _files in os.walk(folder):  # the hub folder is read-only
+                os.chmod(parent, 0o700)
             shutil.rmtree(folder)
             print(f"removed {folder}", file=out)
 

@@ -1,0 +1,475 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+"""The hub: the master Remote Control server, whose sessions may only use the supervisor's MCP tools.
+
+Master sessions start projects' servers, track them and stop them. rouseabout owns
+everything they run with: a read-only working folder (CLAUDE.md, .mcp.json), a settings
+file that denies every built-in tool (no shell, no file access, no web) and allows only
+the four tools below, and a Claude configuration folder of their own (CLAUDE_CONFIG_DIR)
+holding nothing but their login and the trust of that folder: none of the user's
+settings, hooks, plugins or MCP servers.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import termios
+import time
+import tty
+from pathlib import Path
+from typing import Any
+
+from rouseabout.config import Paths, UnsafeStateDir, private_dir
+from rouseabout.mcp import Tool, ToolError
+
+LOGIN_NEEDED = "the hub is not logged in to Claude: run `rouseabout login`"
+REMOTE_NEEDED = "Remote Control is not enabled for the hub yet: run `rouseabout login`"
+REMOTE_PROMPT = "Enable Remote Control? (y/n)"
+ENABLE_TIMEOUT = 90.0
+ANSWER_TIMEOUT = 300.0  # when the person answers
+REAP_WAIT = 5.0  # seconds claude gets to stop after Ctrl+C
+LOCK_NAME = "hub.lock"  # in the hub's data folder: who may write its files now
+SERVER = "rouseabout"  # the MCP server's name in .mcp.json and in permission rules
+URL_VAR, TOKEN_VAR = "ROUSEABOUT_MCP_URL", "ROUSEABOUT_MCP_TOKEN"
+TOOL_NAMES = ("list_projects", "start_session", "list_sessions", "stop_session")
+# Denied whatever the probe below reports (some exist only in some versions or setups).
+DENIED_TOOLS = ("Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
+                "Agent", "Task", "SendMessage", "ListAgents", "Workflow", "Skill", "CronCreate",
+                "CronDelete", "CronList", "RemoteTrigger", "EnterWorktree", "ExitWorktree", "Monitor", "TaskStop")
+# Kept: Read, because Claude Code loads CLAUDE.md only while Read is allowed (dontAsk refuses any read
+# outside the hub folder), and EndConversation, which no rule can remove.
+KEPT_TOOLS = ("Read", "EndConversation")
+# Environment of the hub server, besides CLAUDE_CONFIG_DIR and the MCP variables: no claude.ai
+# connectors, and MCP tools loaded up front (no ToolSearch, which would load them on demand).
+FIXED_ENV = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false", "ENABLE_TOOL_SEARCH": "false"}
+PROBE_TIMEOUT = 30.0
+READY_AFTER = 3.0  # seconds a started server must stay up before start_session reports it
+START_WAIT = 30.0
+POLL = 0.5
+
+CLAUDE_MD = """\
+# Hub
+
+You run in the hub of rouseabout. Your only job is to start, track and stop Remote
+Control servers for the user's projects, with the `rouseabout` MCP tools. You have no
+shell, cannot write files and can read nothing outside this folder: do not try to work
+on a project from here.
+
+- `list_projects`: the projects that can be started (`available`), the ones already
+  running (`open`), and the ones that cannot be started, with the reason.
+- `start_session` with a project name from that list (`api`, or `work/api` when two
+  projects share a name): starts its server. Then tell the user to pick the returned
+  environment name in the Claude app and to start a session there.
+- `list_sessions`: the running servers, their memory, how long they have been idle and
+  when an opened one closes by itself.
+- `stop_session`: stops a started project. Ask before using `force`: it interrupts work
+  in progress.
+
+When a project is not trusted, only the user can fix it, in a terminal on this machine:
+`rouseabout trust <path>`.
+"""
+
+MCP_JSON = {"mcpServers": {SERVER: {"type": "http", "url": f"${{{URL_VAR}}}",
+                                    "headers": {"Authorization": f"Bearer ${{{TOKEN_VAR}}}"}}}}
+
+
+class HubError(Exception):
+    """The hub cannot be started safely."""
+
+
+def mcp_tools() -> list[str]:
+    """The four tools, as Claude Code names them."""
+    return [f"mcp__{SERVER}__{name}" for name in TOOL_NAMES]
+
+
+def allowed_tools() -> set[str]:
+    return set(mcp_tools()) | set(KEPT_TOOLS)
+
+
+def settings(deny: tuple[str, ...] | list[str] = DENIED_TOOLS) -> dict[str, Any]:
+    """Settings of hub sessions, passed with --settings: deny rules win over any allow rule."""
+    return {
+        "permissions": {
+            "defaultMode": "dontAsk",
+            "allow": mcp_tools(),
+            "deny": list(deny),
+            "disableBypassPermissionsMode": "disable",
+        },
+        "enabledMcpjsonServers": [SERVER],
+        "disableAllHooks": True,
+        "disableWorkflows": True,
+        "disableAgentView": True,
+        "disableBundledSkills": True,
+    }
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Atomic write, mode 0600."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    tmp.replace(path)
+
+
+def write_settings(path: Path, deny: tuple[str, ...] | list[str] = DENIED_TOOLS) -> None:
+    """Only while the hub's server is down: Claude Code reads the file once, and a server whose
+    settings file changed starts no session until it is restarted."""
+    private_dir(path.parent, create=True)
+    _write_private(path, json.dumps(settings(deny), indent=2))
+
+
+def probe(claude_bin: str, folder: Path, env: dict[str, str], settings_file: Path,
+          timeout: float = PROBE_TIMEOUT) -> dict[str, Any]:
+    """What a hub session starts with: the `init` event of a print-mode session started like one.
+
+    Claude Code reports its tools, memory files and MCP servers before it sends anything
+    to the model; the session is killed right then.
+    """
+    cmd = [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
+           "--settings", str(settings_file), "rouseabout probe: reply with nothing"]
+    try:
+        proc = subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise HubError(f"cannot run {claude_bin}: {exc}") from None
+    buffer, deadline = b"", time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if not ready:
+                continue
+            data = os.read(proc.stdout.fileno(), 65536)
+            if not data:
+                break
+            buffer += data
+            *lines, buffer = buffer.split(b"\n")
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(event, dict) and event.get("type") == "system" and event.get("subtype") == "init"
+                        and isinstance(event.get("tools"), list)):
+                    return event
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        proc.stdout.close()
+    raise HubError("claude did not report the tools of a hub session")
+
+
+def harden(paths: Paths, claude_bin: str, env: dict[str, str], probe=probe) -> list[str]:
+    """Deny every tool the hub does not need, as this Claude Code reports them; the tools left.
+
+    A first probe runs without deny rules to see every tool, the settings then deny all
+    but the allowed ones, and a second probe checks the result: HubError if anything else
+    is left (a tool that cannot be denied), so that the hub never starts with more.
+    """
+    probe_file = paths.hub_settings.with_name("hub-probe.json")
+    write_settings(probe_file, deny=())
+    try:
+        found = probe(claude_bin, paths.hub_dir, env, probe_file)["tools"]
+    finally:
+        probe_file.unlink(missing_ok=True)
+    allowed = allowed_tools()
+    deny = sorted(set(DENIED_TOOLS) | {t for t in found if isinstance(t, str) and t not in allowed})
+    write_settings(paths.hub_settings, deny)
+    left = sorted(str(t) for t in probe(claude_bin, paths.hub_dir, env, paths.hub_settings)["tools"])
+    extra = [t for t in left if t not in allowed]
+    if extra:
+        raise HubError(f"the hub would keep tools that cannot be denied: {', '.join(extra)}")
+    return left
+
+
+def files() -> dict[str, str]:
+    """Name -> content of the files in the hub folder."""
+    return {"CLAUDE.md": CLAUDE_MD, ".mcp.json": json.dumps(MCP_JSON, indent=2) + "\n"}
+
+
+def _remove(path: Path) -> None:
+    """Remove a file, a symbolic link (not what it points to) or a folder, read-only or not."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+    for parent, _dirs, _files in os.walk(path):  # never follows links; a read-only folder cannot be emptied
+        os.chmod(parent, 0o700)
+    shutil.rmtree(path)
+
+
+def write_folder(folder: Path) -> list[str]:
+    """Make the hub folder hold exactly rouseabout's files, read-only; the names of what else was removed.
+
+    Claude Code loads more than CLAUDE.md from a working folder (settings, skills, agents,
+    commands): nothing but the two files may be there. The folder must be a real one of this
+    user, never a symbolic link: what is in it gets removed.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise UnsafeStateDir(f"{folder} is not a folder owned by you: refusing to use it")
+    os.chmod(folder, 0o700)
+    expected = files()
+    removed = sorted(name for name in os.listdir(folder) if name not in expected)
+    for name in [*removed, *expected]:
+        if os.path.lexists(folder / name):
+            _remove(folder / name)
+    for name, content in expected.items():
+        (folder / name).write_text(content, encoding="utf-8")
+        os.chmod(folder / name, 0o400)  # read-only, and only you can read them
+    os.chmod(folder, 0o500)
+    return removed
+
+
+def folder_problems(folder: Path) -> list[str]:
+    """What differs from what write_folder leaves (doctor); UnsafeStateDir when it would refuse it."""
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        return [f"{folder} does not exist yet: it is written when the hub starts"]
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():  # as write_folder refuses it
+        raise UnsafeStateDir(f"{folder} is not a folder owned by you: the hub does not start there")
+    problems = []
+    expected = files()
+    for entry in sorted(os.listdir(folder)):
+        if entry not in expected:
+            problems.append(f"unexpected entry {folder / entry}")
+    for name, content in expected.items():
+        target = folder / name
+        try:
+            same = not target.is_symlink() and target.read_text(encoding="utf-8") == content
+        except OSError:
+            same = False
+        if not same:
+            problems.append(f"{target} is not the one rouseabout writes")
+        elif os.stat(target).st_mode & 0o222:
+            problems.append(f"{target} is writable")
+    if os.stat(folder).st_mode & 0o222:
+        problems.append(f"{folder} is writable")
+    return problems
+
+
+def trust_folder(config_dir: Path, folder: Path) -> None:
+    """Record the trust of the hub folder in the master's own .claude.json (never the user's).
+
+    A file that cannot be read as a JSON object is left alone (HubError): rewriting it would
+    lose what Claude Code keeps there, such as the answer to "Enable Remote Control?".
+    """
+    target = config_dir / ".claude.json"
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise HubError(f"cannot read {target} ({exc}): fix or remove it, then run rouseabout login") from None
+    if not isinstance(data, dict):
+        raise HubError(f"{target} is not a JSON object: fix or remove it, then run rouseabout login")
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        projects = data["projects"] = {}
+    entry = projects.get(str(folder))
+    if not isinstance(entry, dict):
+        entry = projects[str(folder)] = {}
+    if entry.get("hasTrustDialogAccepted") is True:
+        return
+    entry["hasTrustDialogAccepted"] = True
+    _write_private(target, json.dumps(data, indent=2))
+
+
+def lock(paths: Paths) -> int | None:
+    """The lock on the hub's files (its folder, configuration and settings), or None when someone
+    else holds it: the supervisor while it prepares or runs the hub, `login` while it writes them.
+    It also keeps two supervisors with different runtime folders from sharing one hub."""
+    private_dir(paths.data_dir, create=True)
+    fd = os.open(paths.data_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def prepare(paths: Paths) -> list[str]:
+    """The hub's folder and own configuration, written before each start (it is not running then);
+    what was removed from the folder. Its settings file is harden()'s to write."""
+    private_dir(paths.data_dir, create=True)
+    private_dir(paths.hub_config_dir, create=True)
+    removed = write_folder(paths.hub_dir)
+    trust_folder(paths.hub_config_dir, paths.hub_dir)
+    return removed
+
+
+def logged_in(claude_bin: str, config_dir: Path, env: dict[str, str], run=subprocess.run) -> bool | None:
+    """Whether the master's configuration holds a Claude login; None when it cannot be told."""
+    try:
+        result = run([claude_bin, "auth", "status"], env={**env, "CLAUDE_CONFIG_DIR": str(config_dir)},
+                     capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout).get("loggedIn") is True
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return None
+
+
+def remote_enabled(config_dir: Path) -> bool:
+    """Whether Claude Code recorded the answer to its one-time "Enable Remote Control?" question."""
+    try:
+        data = json.loads((config_dir / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("remoteDialogSeen") is True
+
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r")
+
+
+READY_RE = re.compile(r"\b(Connected|Ready)\b")  # how claude says it is up (its wording changes)
+
+
+def enable_remote(command: list[str], folder: Path, env: dict[str, str], out, recorded,
+                  timeout: float = ENABLE_TIMEOUT, clock=time.monotonic, stdin: int | None = None) -> bool:
+    """Run Remote Control once in a pseudo-terminal until the answer to "Enable Remote Control?"
+    is recorded (`recorded()`) or it says it is up, then stop it; True on success.
+
+    Without `stdin`, rouseabout answers y to that question and to nothing else (the hub's
+    own configuration). With `stdin` (a terminal's file descriptor), the person answers:
+    what claude prints is shown on `out` and what they type is passed on. Ctrl+C cancels.
+    """
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - the child only executes claude
+        try:
+            os.chdir(folder)
+            os.execvpe(command[0], command, env)
+        finally:
+            os._exit(127)
+    text, answered, done = "", False, False
+    sources = [fd] if stdin is None else [fd, stdin]
+    deadline = clock() + timeout
+    _copy_window_size(stdin, fd)
+    with _cbreak(stdin):  # each key goes to claude at once, and claude echoes it
+        try:
+            while clock() < deadline and not done:
+                ready, _, _ = select.select(sources, [], [], 0.2)
+                done = recorded()
+                if stdin is not None and stdin in ready:
+                    typed = os.read(stdin, 1024)
+                    if typed:
+                        os.write(fd, typed.replace(b"\n", b"\r"))  # Enter, as a terminal in raw mode sends it
+                    else:
+                        sources.remove(stdin)  # end of input: claude may still be up on its own
+                if fd not in ready:
+                    continue
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:  # Linux reports the child's exit as EIO
+                    data = b""
+                if not data:
+                    break
+                chunk = data.decode(errors="replace")
+                text += _ANSI.sub("", chunk)
+                if stdin is not None:
+                    out.write(chunk)
+                    out.flush()
+                elif not answered and REMOTE_PROMPT in text:
+                    print("answering y to Claude Code's \"Enable Remote Control?\" for the hub", file=out, flush=True)
+                    os.write(fd, b"y\r")
+                    answered = True
+                elif "(y/n)" in text.replace(REMOTE_PROMPT, ""):
+                    print(f"unexpected question from claude:\n{text[-500:]}", file=out)
+                    break
+                done = done or recorded() or bool(READY_RE.search(text))
+        except KeyboardInterrupt:
+            print("\ncancelled", file=out)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGINT)
+            _reap(pid)
+            os.close(fd)
+    return done
+
+
+@contextlib.contextmanager
+def _cbreak(fd: int | None):
+    """The terminal passes each key on at once and does not echo it (claude does); Ctrl+C still works."""
+    try:
+        saved = termios.tcgetattr(fd) if fd is not None else None
+    except termios.error:
+        saved = None
+    if saved is not None:
+        tty.setcbreak(fd, termios.TCSANOW)  # keeps what was typed ahead
+    try:
+        yield
+    finally:
+        if saved is not None:
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+
+
+def _copy_window_size(source: int | None, target: int) -> None:
+    """Give claude's pseudo-terminal the size of the person's terminal, so that its screen fits."""
+    if source is None:
+        return
+    with contextlib.suppress(OSError):
+        size = fcntl.ioctl(source, termios.TIOCGWINSZ, b"\0" * 8)
+        fcntl.ioctl(target, termios.TIOCSWINSZ, size)
+
+
+def _reap(pid: int) -> None:
+    """Wait for claude to stop, then kill what is left of its process group (pty.fork made it the leader)."""
+    end = time.monotonic() + REAP_WAIT
+    while time.monotonic() < end and not os.waitpid(pid, os.WNOHANG)[0]:
+        time.sleep(0.05)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):  # reaped in the loop above
+        os.waitpid(pid, 0)
+
+
+class HubTools:
+    """The MCP tools, run against a Supervisor (through its loop: see Supervisor.submit)."""
+
+    def __init__(self, sup, sleep=time.sleep, clock=time.monotonic):
+        self.sup, self.sleep, self.clock = sup, sleep, clock
+
+    def tools(self) -> list[Tool]:
+        project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
+        return [
+            Tool("list_projects", "List the projects that can be started, the running ones, and the ones that "
+                 "cannot be started with the reason.", {}, (), lambda a: self.sup.submit(self.sup.tool_projects)),
+            Tool("start_session", "Start the Remote Control server of a project and wait until it is up. The "
+                 "user then picks the returned environment in the Claude app.", project, ("project",),
+                 self.start),
+            Tool("list_sessions", "List the running Remote Control servers: state, memory, idle time.", {}, (),
+                 lambda a: self.sup.submit(self.sup.tool_sessions)),
+            Tool("stop_session", "Stop the server of a started project. force also stops it while its sessions "
+                 "work (interrupting them).",
+                 {**project, "force": {"type": "boolean", "description": "stop even while sessions work"}},
+                 ("project",), lambda a: self.sup.submit(lambda: self.sup.tool_stop(a["project"],
+                                                                                    a.get("force", False)))),
+        ]
+
+    def start(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        opened = self.sup.submit(lambda: self.sup.tool_open(arguments["project"]))
+        deadline = self.clock() + START_WAIT
+        while True:
+            status = self.sup.submit(lambda: self.sup.tool_ready(opened["path"], opened["asked"]))
+            if status == "ready":
+                return {"project": opened["project"], "environment": opened["environment"],
+                        "already_open": opened["already_open"], "status": "running",
+                        "next": "pick this environment in the Claude app and start a session there"}
+            if status != "starting":
+                raise ToolError(f"{opened['project']}: {status}")
+            if self.clock() >= deadline:
+                return {"project": opened["project"], "environment": opened["environment"], "status": "starting",
+                        "next": "not up yet: check list_sessions in a moment"}
+            self.sleep(POLL)

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 import json
 import os
 import re
@@ -5,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from rc_shepherd import units
-from rc_shepherd.config import (
+from rouseabout import units
+from rouseabout.config import (
     ConfigError,
     ServerOptions,
     default_config_path,
@@ -25,7 +27,7 @@ def test_parse_duration(value, seconds):
     assert units.parse_duration(value) == seconds
 
 
-@pytest.mark.parametrize("value", [True, "5", "5x", "", None, [1]])
+@pytest.mark.parametrize("value", [True, "5", "5x", "", None, [1], float("nan"), float("inf"), "9" * 400 + "s"])
 def test_parse_duration_rejects(value):
     with pytest.raises((ValueError, TypeError)):
         units.parse_duration(value)
@@ -51,15 +53,15 @@ def test_format_duration(seconds, text):
 # -- paths ---------------------------------------------------------------------
 def test_default_paths(home, tmp_path):
     env = {"HOME": str(home)}
-    assert default_config_path(env) == home / ".config" / "rc-shepherd" / "config.toml"
+    assert default_config_path(env) == home / ".config" / "rouseabout" / "config.toml"
     assert default_state_file(env).name == "state.json"
-    assert default_config_path({"HOME": "/h", "XDG_CONFIG_HOME": "/x"}) == Path("/x/rc-shepherd/config.toml")
-    assert default_state_file({"XDG_RUNTIME_DIR": "/run/u"}) == Path("/run/u/rc-shepherd/state.json")
-    assert default_state_file({"XDG_RUNTIME_DIR": ""}) == Path(f"/tmp/rc-shepherd-{os.getuid()}/state.json")
+    assert default_config_path({"HOME": "/h", "XDG_CONFIG_HOME": "/x"}) == Path("/x/rouseabout/config.toml")
+    assert default_state_file({"XDG_RUNTIME_DIR": "/run/u"}) == Path("/run/u/rouseabout/state.json")
+    assert default_state_file({"XDG_RUNTIME_DIR": ""}) == Path(f"/tmp/rouseabout-{os.getuid()}/state.json")
 
 
 def test_private_dir(tmp_path, monkeypatch):
-    from rc_shepherd.config import UnsafeStateDir, private_dir
+    from rouseabout.config import UnsafeStateDir, private_dir
     folder = tmp_path / "run" / "state"
     assert private_dir(folder) is False and not folder.exists()
     assert private_dir(folder, create=True) is True
@@ -89,27 +91,28 @@ def test_expand(home):
 # -- loading -------------------------------------------------------------------
 def test_defaults_without_file(env, home):
     cfg = load_config(None, env)
-    assert cfg.discovery.mode == "auto" and cfg.discovery.roots == [home] and cfg.discovery.depth == 0
-    assert cfg.defaults == ServerOptions()
-    assert cfg.projects == [] and cfg.supervisor.claude_bin == "claude"
+    assert cfg.discovery.roots == [home] and cfg.discovery.depth == 0
+    assert cfg.defaults == ServerOptions() and cfg.supervisor.claude_bin == "claude"
+    assert cfg.paths.hub_dir == Path(env["XDG_STATE_HOME"]) / "rouseabout" / "hub"
+    plain = load_config(None, {k: v for k, v in env.items() if k != "XDG_STATE_HOME"})
+    assert plain.paths.hub_config_dir == home / ".local" / "state" / "rouseabout" / "claude"
+    assert cfg.paths.hub_settings == cfg.paths.state_file.parent / "hub-settings.json"
     assert cfg.paths.claude_json == home / ".claude.json"
 
 
 def test_example_config_matches_defaults(load):
     cfg = load(example_config())
     assert cfg.defaults == ServerOptions()
-    assert cfg.discovery.active_within is None and cfg.supervisor.min_free_memory == 0
+    assert cfg.hub.port == 0 and cfg.hub.name == "hub" and cfg.supervisor.min_free_memory == 0
 
 
 def test_full_config(load, home):
     cfg = load("""
 [discovery]
-mode = "auto"
 roots = ["~/projects", "/srv/code"]
 depth = 2
-require_trust = false
-require_history = false
-active_within = "30d"
+min_depth = 1
+project_marker = ".git"
 allow = ["a*"]
 deny = ["*-old"]
 interval = "2m"
@@ -124,16 +127,11 @@ chrome = "off"
 name_template = "{host}-{name}"
 extra_args = ["--verbose"]
 env = { B = "2", A = "1" }
+create_session = false
 
-[[project]]
-path = "~/projects/alpha"
-permission_mode = "plan"
-
-[[project]]
-path = "/srv/code/beta"
-enabled = false
-permission_mode = "bypassPermissions"
-allow_bypass = true
+[hub]
+port = 4567
+name = "{host}-hub"
 
 [supervisor]
 restart_backoff = { base = "1s", max = "1m", healthy_after = "5m" }
@@ -143,35 +141,46 @@ on_failure = "notify {name}"
 on_failure_after = 2
 claude_bin = "/opt/claude"
 idle_after = "10m"
+idle_stop = "2h"
 log_format = "json"
 """)
     d = cfg.discovery
     assert d.roots == [home / "projects", Path("/srv/code")] and d.depth == 2
-    assert (d.require_trust, d.require_history, d.active_within, d.interval, d.max_servers) == (
-        False, False, 2592000.0, 120.0, 4)
+    assert (d.min_depth, d.project_marker) == (1, ".git")
+    assert (cfg.hub.port, cfg.hub.name) == (4567, "{host}-hub")
+    assert cfg.supervisor.idle_stop == 7200
+    assert load('[supervisor]\nidle_stop = ""\n').supervisor.idle_stop is None
+    assert (d.allow, d.deny, d.interval, d.max_servers) == (["a*"], ["*-old"], 120.0, 4)
     assert cfg.defaults.env == (("A", "1"), ("B", "2")) and cfg.defaults.extra_args == ("--verbose",)
-    alpha = cfg.options_for(home / "projects" / "alpha")
-    assert alpha.permission_mode == "plan" and alpha.spawn == "worktree"
-    beta = cfg.entry_for(Path("/srv/code/beta"))
-    assert beta.enabled is False and cfg.options_for(beta.path).allow_bypass
-    assert cfg.options_for(Path("/elsewhere")) == cfg.defaults
+    assert cfg.defaults.create_session is False and cfg.defaults.spawn == "worktree"
     s = cfg.supervisor
     assert (s.backoff_base, s.backoff_max, s.healthy_after, s.stop_timeout) == (1, 60, 300, 3)
     assert (s.min_free_memory, s.on_failure_after, s.log_format, s.idle_after) == (2**30, 2, "json", 600)
     dumped = dumps_json(cfg)
-    assert '"permission_mode": "plan"' in dumped and '"A": "<hidden>"' in dumped and '"1"' not in dumped
+    assert '"permission_mode": "acceptEdits"' in dumped and '"A": "<hidden>"' in dumped and '"1"' not in dumped
+    assert json.loads(dumped)["hub"] == {"port": 4567, "name": "{host}-hub", "folder": str(cfg.paths.hub_dir),
+                                         "claude_config_dir": str(cfg.paths.hub_config_dir)}
 
 
 @pytest.mark.parametrize("text, message", [
     ("nope = 1", "config: unknown key(s): nope"),
     ("discovery = 1", "discovery must be a table"),
-    ("[discovery]\nmode = \"x\"", "discovery.mode: must be one of"),
     ("[discovery]\nroots = \"~\"", "discovery.roots: must be a list"),
     ("[discovery]\nroots = [\"rel\"]", "must be absolute"),
     ("[discovery]\ndepth = -1", "discovery.depth: must be an integer >= 0"),
-    ("[discovery]\nrequire_trust = 1", "must be true or false"),
+    ("[supervisor]\nidle_stop = \"30s\"", "supervisor.idle_stop: must be at least 60s"),
+    ("[hub]\npath = \"~/hub\"", "hub: unknown key(s): path"),
+    ("[hub]\nname = \"\"", "hub.name: must not be empty"),
+    ("[hub]\nname = \"{x}\"", "hub.name: invalid template"),
+    ("[hub]\nport = 70000", "hub.port: must be a port number"),
+    ("[hub]\nport = -1", "hub.port: must be an integer >= 0"),
+    ("[hub]\nfoo = 1", "hub: unknown key(s): foo"),
+    ("[discovery]\nmin_depth = -1", "discovery.min_depth: must be an integer >= 0"),
+    ("[discovery]\ndepth = 1\nmin_depth = 2", "min_depth must not exceed discovery.depth"),
+    ("[discovery]\nproject_marker = \"a/b\"", "project_marker: must be a single file or folder name"),
+    ("[discovery]\nproject_marker = \"..\"", "project_marker: must be a single"),
+    ("[discovery]\nproject_marker = 1", "project_marker: must be a string"),
     ("[discovery]\ninterval = \"1s\"", "must be at least 5s"),
-    ("[discovery]\nactive_within = \"soon\"", "invalid duration"),
     ("[discovery]\nmax_servers = -1", "max_servers"),
     ("[discovery]\nextra = 1", "discovery: unknown key(s): extra"),
     ("[defaults]\npermission_mode = \"yolo\"", "defaults.permission_mode"),
@@ -185,6 +194,7 @@ log_format = "json"
     ("[defaults]\nname_template = 3", "must be a string"),
     ("[defaults]\nenv = { A = 1 }", "table of string values"),
     ("[defaults]\nenv = { \"1A\" = \"x\" }", "invalid variable name"),
+    ("[defaults]\ncreate_session = \"no\"", "defaults.create_session: must be true or false"),
     ("[defaults]\nfoo = 1", "defaults: unknown key(s): foo"),
     ("[supervisor]\nrestart_backoff = { base = \"10s\", max = \"5s\" }", "max must be >= base"),
     ("[supervisor]\nrestart_backoff = { jitter = 1 }", "restart_backoff: unknown key(s): jitter"),
@@ -193,11 +203,6 @@ log_format = "json"
     ("[supervisor]\nidle_after = \"30s\"", "supervisor.idle_after: must be at least 60s"),
     ("[supervisor]\nlog_format = \"xml\"", "log_format"),
     ("[supervisor]\nfoo = 1", "supervisor: unknown key(s): foo"),
-    ("project = 1", "array of tables"),
-    ("[[project]]\nenabled = true", "path is required"),
-    ("[[project]]\npath = \"/a\"\nfoo = 1", "project[0]: unknown key(s): foo"),
-    ("[[project]]\npath = \"/a\"\n[[project]]\npath = \"/a\"", "declared twice"),
-    ("[[project]]\npath = \"/a\"\npermission_mode = \"bypassPermissions\"", "project[0]: permission_mode"),
     # Permissions changed through extra_args instead, as separate or `=` arguments, or hidden behind a safe flag.
     ("[defaults]\nextra_args = [\"--permission-mode\", \"bypassPermissions\"]",
      "defaults.extra_args: --permission-mode needs allow_bypass = true"),
@@ -205,11 +210,21 @@ log_format = "json"
     ("[defaults]\nextra_args = [\"--settings\", \"/tmp/s.json\"]", "defaults.extra_args: --settings needs"),
     ("[defaults]\nextra_args = [\"--debug-file\", \"--settings=/tmp/s.json\"]", "extra_args: --settings needs"),
     ("[defaults]\nextra_args = [\"--\", \"--settings\"]", "defaults.extra_args: -- needs"),
-    ("[[project]]\npath = \"/a\"\nextra_args = [\"--dangerously-skip-permissions\"]",
-     "project[0].extra_args: --dangerously-skip-permissions needs"),
-    ("[[project]]\npath = \"/a\"\nextra_args = [\"--some-future-flag\"]", "project[0].extra_args: --some-future-flag"),
-    ("[discovery]\nmode = \"list\"", "needs at least one"),
     ("[discovery\n", "config.toml"),
+    # Values TOML allows that no deadline or comparison can use.
+    ("[supervisor]\nidle_stop = nan", "supervisor.idle_stop: invalid duration nan: must be a finite number"),
+    ("[supervisor]\nstop_timeout = inf", "supervisor.stop_timeout: invalid duration inf"),
+    ("[supervisor]\nmin_free_memory = -1", "supervisor.min_free_memory: must not be negative"),
+    # A relative claude_bin or settings file would depend on the folder it is used from.
+    ("[supervisor]\nclaude_bin = \"bin/claude\"", "supervisor.claude_bin: must be a command name (claude) or an "
+                                                 "absolute path"),
+    ("[supervisor]\nclaude_bin = \"\"", "supervisor.claude_bin: must be a command name"),
+    ("[defaults]\nsettings = \"rc.json\"", "defaults.settings: path 'rc.json' must be absolute or start with ~/"),
+    # What the supervisor alone hands out: its marks, the hub's MCP access, systemd's socket.
+    ("[defaults]\nenv = { ROUSEABOUT_MCP_TOKEN = \"x\", NOTIFY_SOCKET = \"/run/n\" }",
+     "defaults.env: reserved for rouseabout and systemd: NOTIFY_SOCKET, ROUSEABOUT_MCP_TOKEN"),
+    ("[defaults]\nenv = { CLAUDE_CONFIG_DIR = \"rel\" }", "defaults.env: path 'rel' must be absolute"),
+    ("[hub]\nname = \"{name.upper.x}\"", "hub.name: invalid template"),
 ])
 def test_invalid_config(load, text, message):
     with pytest.raises(ConfigError, match=re.escape(message)):
@@ -220,14 +235,42 @@ def test_extra_args_safe_flags_and_allow_bypass(load):
     safe = ["--verbose", "-d", "--debug=api,hooks", "--debug-file", "/tmp/rc.log", "--no-create-session-in-dir",
             "--remote-control-session-name-prefix=box"]
     assert load(f"[defaults]\nextra_args = {json.dumps(safe)}\n").defaults.extra_args == tuple(safe)
-    cfg = load('[[project]]\npath = "/a"\nallow_bypass = true\nextra_args = ["--settings", "/tmp/s.json"]\n')
-    assert cfg.options_for(Path("/a")).extra_args == ("--settings", "/tmp/s.json")
+    cfg = load('[defaults]\nallow_bypass = true\nextra_args = ["--settings", "/tmp/s.json"]\n')
+    assert cfg.defaults.extra_args == ("--settings", "/tmp/s.json")
 
 
-def test_list_mode_with_projects(load):
-    cfg = load('[discovery]\nmode = "list"\n[[project]]\npath = "/a"\n')
-    assert cfg.discovery.mode == "list" and cfg.projects[0].path == Path("/a")
+def test_hub_options_are_fixed(load):
+    cfg = load('[defaults]\npermission_mode = "bypassPermissions"\nallow_bypass = true\ncapacity = 4\n'
+               'settings = "/s.json"\nenv = { A = "1" }\nextra_args = ["--verbose"]\ncreate_session = false\n'
+               '[hub]\nname = "{host}/hub"\n')
+    # [defaults] cannot loosen the master's options.
+    assert cfg.hub_options() == ServerOptions(
+        permission_mode="dontAsk", spawn="same-dir", capacity=4, chrome="off", name_template="{host}/hub",
+        settings=str(cfg.paths.hub_settings), create_session=False)
 
 
-def test_active_within_empty_string(load):
-    assert load('[discovery]\nactive_within = ""\n').discovery.active_within is None
+def test_config_file_that_cannot_be_read(env, config_file):
+    config_file.mkdir()  # a folder
+    with pytest.raises(ConfigError, match="Is a directory"):
+        load_config(None, env)
+    config_file.rmdir()
+    config_file.write_bytes(b"\xff\xfe")
+    with pytest.raises(ConfigError, match="codec can't decode"):
+        load_config(None, env)
+    config_file.unlink()
+    assert load_config(None, env).discovery.roots  # missing: the defaults
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(config_file, env, required=True)  # named on the command line
+
+
+def test_paths_are_absolute_and_claude_config_dir_is_followed(load, home):
+    cfg = load('[defaults]\nsettings = "~/rc.json"\nenv = { CLAUDE_CONFIG_DIR = "~/other" }\n'
+               '[supervisor]\nclaude_bin = "~/bin/claude"\n')
+    assert cfg.defaults.settings == str(home / "rc.json") and cfg.supervisor.claude_bin == "~/bin/claude"
+    # Discovery, transcripts and Remote Control's answer: where the projects' servers keep them.
+    assert cfg.paths.claude_json == home / "other" / ".claude.json"
+    assert cfg.paths.transcripts_root == home / "other" / "projects"
+    assert dict(cfg.defaults.env)["CLAUDE_CONFIG_DIR"] == str(home / "other")
+    shell = {"HOME": str(home), "CLAUDE_CONFIG_DIR": "/elsewhere", "X": "1"}
+    assert cfg.person_env(shell) == {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "other"), "X": "1"}
+    assert load("").person_env(shell) == {"HOME": str(home), "X": "1"}  # the shell's own is not the one used

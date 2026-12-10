@@ -1,0 +1,83 @@
+# AGENTS.md
+
+The entry point for AI agents working on this repository. Read it first, then follow the links to what your task needs.
+
+## The project
+
+rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use four MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `src/rouseabout/supervisor.py` | The loop: servers' lifecycle, requests, idle and update checks, process tracking, the MCP tools' implementation, the state file |
+| `src/rouseabout/hub.py` | The hub: its folder, settings, tool probe and hardening, login check, enabling Remote Control, the `HubTools` MCP adapter |
+| `src/rouseabout/mcp.py` | The MCP server (streamable HTTP, JSON responses, token, Host/Origin checks) |
+| `src/rouseabout/discovery.py` | Which folders are projects, their states and labels |
+| `src/rouseabout/activation.py` | The open set (`open.json`) and name resolution |
+| `src/rouseabout/locate.py` | Finding the `claude` executable and noticing its updates |
+| `src/rouseabout/procscan.py` | `/proc` helpers: process table, environment marks, memory, manual servers |
+| `src/rouseabout/config.py` | Configuration schema, validation, paths |
+| `src/rouseabout/cli.py`, `completion.py` | The command line |
+| `src/rouseabout/service.py`, `doctor.py` | The systemd unit and the checks |
+| `src/rouseabout/config.example.toml` | The commented configuration reference (`config init`) |
+| `install.sh` | POSIX sh installer from a checkout |
+| `scripts/` | Release metadata, standalone build and its smoke test |
+| `tests/` | pytest; `conftest.py` holds the fake `claude` |
+| `doc/` | User and developer documentation; `doc/assets/` the README images and their sources |
+| `.github/workflows/` | CI (`ci.yml`) and releases (`release.yml`) |
+
+## Rules
+
+- **Runtime**: the Python standard library only, Python 3.11+. No new dependencies.
+- **Tests**: every change comes with tests; coverage stays at 100% of lines and branches. Tests never start a real `claude`: extend the fake in `tests/conftest.py` (and the shell one in `scripts/smoke_standalone.py`) instead.
+- **Checks before you finish**, all must pass:
+
+  ```bash
+  .venv/bin/ruff check src tests scripts
+  PYTHONSAFEPATH=1 .venv/bin/coverage run -m pytest && .venv/bin/coverage report
+  shellcheck --shell=sh install.sh                                    # when install.sh changed
+  ROUSEABOUT_INTEGRATION=1 .venv/bin/pytest tests/test_install_script.py   # when install.sh changed
+  ```
+
+  Set up `.venv` as [Development](doc/development.md) shows.
+- **Language**: repository content (code, comments, docs, commit messages) is English.
+- **License header**: every file that can hold a comment starts with `# Copyright (c) 2026 kogeler` and `# SPDX-License-Identifier: MIT` (after a shebang; one `<!-- … -->` line in HTML/SVG). Not in Markdown, `LICENSE`, `.version` or generated `requirements/*.txt`.
+- **Commits and pull requests** carry no AI attribution lines (no `Co-Authored-By`, no "Generated with").
+- **Version and changelog**: the version lives in `.version` only; a raised version needs its `## X.Y.Z` section in `CHANGELOG.md`. See [Releases](doc/development.md#releases).
+- **Docs**: when behaviour changes, update the matching page in `doc/` and `config.example.toml`. Keep the README short: it links to `doc/`.
+
+## Invariants that must hold
+
+Security and reliability rest on these; do not weaken them, and add tests when you touch them.
+
+1. **The hub stays locked down** ([doc/hub.md](doc/hub.md#how-it-is-locked-down)): its own `CLAUDE_CONFIG_DIR`, a read-only folder holding exactly its two files (anything else removed at every start, never through a symbolic link), `dontAsk`, a settings file outside its folder that denies every tool the probe reports except `Read`, `EndConversation` and the MCP tools (`hub.harden`), and the hub does not start if any other tool remains, if one of its MCP tools is missing, or if Claude Code changed on disk during the probes. A Remote Control started by hand in its folder is never adopted as the hub. A new MCP tool goes into `hub.TOOL_NAMES` and must never take an arbitrary path: resolve names against discovery.
+2. **The MCP server** binds `127.0.0.1` only, requires the per-start token, refuses foreign `Host`/`Origin` (closing the connection), and bounds connections in time and number. The token and URL go to the hub's server and its probes alone (`Supervisor.plain_env` strips `HUB_ENV`, systemd's notification socket included, from everything else the supervisor runs: servers, `claude` checks, `on_failure`; the configuration refuses them in `[defaults].env`).
+3. **Never write the person's `~/.claude.json`.** Trust is their manual act (`trust`); rouseabout writes trust only into the hub's own configuration.
+4. **Every request is checked against discovery** in the supervisor, and a project's server is (re)started only after a fresh discovery; nothing from the CLI or MCP is trusted alone. A request file is acted on only for an explicit action with well-typed fields.
+5. **Process tracking** ([doc/how-it-works.md](doc/how-it-works.md#nothing-escapes-it)): servers start with `start_new_session=True` and two marks in their environment, `ROUSEABOUT_OWNER` (the state folder) and `ROUSEABOUT_SERVER` (an id per start); a stray is a process of the same state folder whose server id belongs to no running server, wherever it is in the process tree (Claude Code runs each command in a process session of its own). Signals go only to a server's own process group or to marked processes; a stray's owner and server id are re-checked before SIGKILL. One supervisor per state folder (lock); the CLI signals only the pid holding that lock (`procscan.lock_holder`).
+6. **Threads and signals**: all supervisor state changes happen in the loop thread. The MCP thread runs work through `Supervisor.submit`. Signal handlers only set flags (no locks): the loop is woken through the pipe given to `signal.set_wakeup_fd`.
+7. **Claude Code** is run by the absolute path from `locate` (never a bare `claude`), and identified by file, inode, size and time, not by path alone.
+8. **Claude Code changes between versions.** Prefer recorded state (configuration files) and structured output (`stream-json` events) over matching its printed wording; when matching text is unavoidable, accept the variants known so far and keep a fallback.
+9. **The systemd unit is not sandboxed**: projects keep the person's rights. Restrict the hub with Claude Code's own options, never through the unit.
+10. **Never rewrite what a running server read once**: its `--settings` file and the hub's folder change only while the hub is down, under the hub lock (`hub.lock`: held by the supervisor while it prepares or runs the hub, by `login` while it writes); a server whose settings file changed is flagged, not silently broken.
+
+## Do not
+
+- Install or start the real service, or start a real `claude remote-control`, as part of tests or checks. `scripts/smoke_standalone.py --service` is for throwaway CI machines only.
+- Run `rouseabout login` or `trust` for the person: they need a terminal and the person's answers.
+- Prune shared container stores or remove what you did not create.
+
+## Find more
+
+| Need | Read |
+| --- | --- |
+| What a user does, step by step | [doc/getting-started.md](doc/getting-started.md) |
+| Every configuration key | [doc/configuration.md](doc/configuration.md) |
+| Every command and exit code | [doc/commands.md](doc/commands.md) |
+| Architecture, state files, idle, updates | [doc/how-it-works.md](doc/how-it-works.md) |
+| The hub and its MCP tools | [doc/hub.md](doc/hub.md) |
+| The security design | [doc/security.md](doc/security.md) |
+| Errors and their fixes | [doc/troubleshooting.md](doc/troubleshooting.md) |
+| Packages, standalone build, releases, CI | [doc/development.md](doc/development.md) |
+| Open items | [TODO.md](TODO.md) |

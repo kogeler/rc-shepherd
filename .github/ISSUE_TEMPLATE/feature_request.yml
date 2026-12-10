@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 name: Feature request
 description: Suggest an improvement.
 labels: [enhancement]

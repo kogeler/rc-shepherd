@@ -1,0 +1,64 @@
+# Getting started
+
+After [installing](installation.md), four steps, each done once.
+
+## 1. Log in
+
+```bash
+rouseabout login
+```
+
+It explains each step and skips the ones already done:
+
+1. **The hub.** The hub runs with a Claude configuration of its own (`~/.local/state/rouseabout/claude`), so `login` runs `claude auth login` for it, in your browser. Your own login is neither used nor changed. Claude Code then asks once whether to enable Remote Control in that configuration; it belongs to rouseabout, which answers yes.
+2. **Your configuration.** Projects' servers run with your own Claude configuration, where Claude Code asks the same question once, and they have no terminal to answer it. If you never did, `login` runs Claude Code once in an empty folder of its own (`~/.local/state/rouseabout/setup`): it asks whether you trust that folder, then whether to enable Remote Control. You answer both, and Claude Code is stopped as soon as your answer is recorded.
+
+## 2. Choose where your projects are
+
+By default, every folder of your home folder that Claude Code trusts is a project. To narrow it, write `~/.config/rouseabout/config.toml` (`rouseabout config init` writes a commented example). For projects kept as `~/projects/{work,personal}/<project>`:
+
+```toml
+[discovery]
+roots = ["~/projects"]
+depth = 2
+min_depth = 2                      # "work" and "personal" are never projects
+project_marker = ".git"            # only folders holding a .git entry
+
+[defaults]
+name_template = "{parent}/{name}"  # "work/api" and "personal/api" stay apart in the app
+```
+
+Whoever uses your Claude account can start any project the hub lists: keep the list to what you want reachable. See [Configuration](configuration.md).
+
+## 3. Trust your projects
+
+Claude Code runs only in folders you trusted, and a server has no terminal to ask. Trust each project once:
+
+```bash
+rouseabout trust ~/projects/work/api   # runs claude there: accept the prompt, quit with /exit
+rouseabout list                        # every project, and whether it can be started
+```
+
+```
+open   /home/me/projects/work/api  (started)
+avail  /home/me/projects/personal/api  (available: rouseabout open personal/api)
+skip   /home/me/projects/work/demo  (untrusted: run `rouseabout trust /home/me/projects/work/demo` in a terminal)
+```
+
+## 4. Start the service
+
+```bash
+rouseabout service install
+rouseabout doctor        # claude, both logins, Remote Control, the service, the hub, projects, memory
+```
+
+## From the phone
+
+Open the Claude app (or Claude desktop, or claude.ai/code): the environment **hub** is there. Start a session in it and ask:
+
+- "what can I start?" (`list_projects`)
+- "start work/api" (`start_session`): a few seconds later it names the new environment; pick it and start a session there
+- "what is running?" (`list_sessions`)
+- "stop work/api" (`stop_session`)
+
+A started project closes by itself after `idle_stop` (4 hours) without activity. Over SSH, `rouseabout open work/api` and `rouseabout close work/api` do the same. See [The hub](hub.md) for what the hub may do, and [Commands](commands.md) for the rest.

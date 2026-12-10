@@ -1,0 +1,1202 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+"""The supervisor: the hub's `claude remote-control` server, one per started project, and the MCP server."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import queue
+import re
+import secrets
+import select
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import weakref
+from concurrent.futures import Future
+from dataclasses import dataclass
+from pathlib import Path
+
+from rouseabout import activation, hub, locate, mcp, procscan
+from rouseabout.config import (
+    CONFIG_DIR_VAR,
+    Config,
+    ConfigError,
+    ServerOptions,
+    UnsafeStateDir,
+    load_config,
+    private_dir,
+)
+from rouseabout.discovery import DiscoveryError, discover, encode_project_path, labels, last_activity
+from rouseabout.units import format_duration
+
+__all__ = ["AlreadyRunning", "Supervisor", "UnsafeStateDir", "request"]
+
+ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|\r")
+RECENT_LINES = 64
+# What `claude remote-control` prints when it has no valid claude.ai login.
+LOGIN_RE = re.compile(r"must be logged in|not logged in|claude auth login|run /login|"
+                      r"token (?:has )?expired|authentication_error|invalid api key", re.IGNORECASE)
+LOGIN_ERROR = "not logged in to Claude: run `claude auth login`"
+# Claude Code asks once per configuration before Remote Control may run; without a terminal it gives up.
+REMOTE_RE = re.compile(r"Enable Remote Control\?")
+REMOTE_ERROR = "Remote Control is not enabled in your Claude configuration yet: run `rouseabout login`"
+SETTINGS_CHANGED = "its settings file changed after it started, so it starts no session until it is restarted"
+# What a server waits for when only the person can help: the status it shows, and on_failure's {reason}.
+NEEDS = {"login": "login required", "remote": "Remote Control not enabled", "claude": "Claude Code not found"}
+PUMP_JOIN = 1.0  # seconds reap waits for the last output of an exited server
+IDLE_CHECK_EVERY = 30.0  # seconds between two idle checks of a server
+MEMORY_EVERY = 30.0  # seconds between two memory readings of a server
+REJECTED_KEPT = 20  # rejected open/close requests (and ids of the handled ones) kept in the state file
+REQUEST_MAX_AGE = 300.0  # seconds after which a request nobody handled is dropped (its command gave up)
+CALL_TIMEOUT = 60.0  # seconds an MCP tool waits for the supervisor's loop, at least
+MEMORY_RETRY = 10.0  # seconds between two checks of the free memory a server waits for
+# Never passed on to what the supervisor starts (servers, claude's other commands, on_failure):
+# the hub's MCP access, which its server and its tool probes alone get back, and systemd's
+# notification socket (the unit accepts notifications from any of its processes).
+HUB_ENV = (hub.URL_VAR, hub.TOKEN_VAR, "NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+# Every server gets OWNER_VAR=<state folder> and SERVER_VAR=<an id of this start> in its
+# environment, and every process it starts (its Claude sessions, their commands, what those
+# leave in the background) inherits them: /proc/<pid>/environ keeps them for the process's
+# whole life, whoever its parent becomes and whatever process session it moves to (Claude
+# Code runs every command of a session in a session of its own). With the lock on the state
+# folder, a process marked with an id that no running server has was left by a server that
+# is gone.
+OWNER_VAR = "ROUSEABOUT_OWNER"
+SERVER_VAR = "ROUSEABOUT_SERVER"
+LOCK_NAME = "supervisor.lock"
+STRAY_POLL = 0.05
+STRAY_KILL_WAIT = 2.0  # seconds for SIGKILL to take effect
+STRAY_ROUNDS = 3  # passes over the strays: one may start more while it is stopped
+WAIT_SLICE = 5.0  # seconds between two watchdog pings inside a long wait
+EXTEND_TIMEOUT = 30.0  # seconds systemd's start or stop timeout is extended by at each ping then
+
+
+class AlreadyRunning(Exception):
+    """Another supervisor uses the same state folder."""
+
+
+def acquire_lock(folder: Path) -> int:
+    """Hold the state folder's lock for this process's life: one supervisor per state folder."""
+    fd = os.open(folder / LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        other = os.read(fd, 32).decode(errors="replace").strip() or "?"
+        os.close(fd)
+        raise AlreadyRunning(f"another supervisor (pid {other}) already uses {folder}") from None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+def clean_line(raw: str) -> str:
+    return ANSI_RE.sub("", raw).replace("\xa0", " ").strip()
+
+
+class Logger:
+    """Writes text or JSON lines; `records` keeps them for tests."""
+
+    def __init__(self, fmt: str = "text", stream=None, wall=time.time):
+        self.fmt = fmt
+        self.stream = stream if stream is not None else sys.stdout
+        self.wall = wall
+        self.lock = threading.Lock()
+
+    def __call__(self, message: str, project: str | None = None, level: str = "info") -> None:
+        if self.fmt == "json":
+            record = {"ts": round(self.wall(), 3), "level": level, "project": project, "msg": message}
+            line = json.dumps(record, ensure_ascii=False)
+        else:
+            prefix = f"[{project}] " if project else ""
+            marker = "" if level == "info" else f"{level.upper()}: "
+            line = f"{marker}{prefix}{message}"
+        with self.lock:
+            print(line, file=self.stream, flush=True)
+
+
+def server_name(path: Path, opts: ServerOptions) -> str:
+    """The name the Claude apps show for the project's server."""
+    return opts.name_template.format(name=path.name, parent=path.parent.name, host=socket.gethostname())
+
+
+def build_command(claude_bin: str, path: Path, opts: ServerOptions) -> list[str]:
+    name = server_name(path, opts)
+    cmd = [claude_bin, "remote-control", "--spawn", opts.spawn, "--capacity", str(opts.capacity), "--name", name]
+    if opts.permission_mode:
+        cmd += ["--permission-mode", opts.permission_mode]
+    if opts.settings:
+        cmd += ["--settings", str(Path(opts.settings).expanduser())]
+    if opts.chrome:
+        cmd.append("--chrome" if opts.chrome == "on" else "--no-chrome")
+    if not opts.create_session:
+        cmd.append("--no-create-session-in-dir")
+    return cmd + list(opts.extra_args)
+
+
+def settings_stamp(opts: ServerOptions) -> tuple | None:
+    """What tells one state of the server's settings file from another (None: no file)."""
+    if not opts.settings:
+        return None
+    try:
+        info = os.stat(Path(opts.settings).expanduser())
+    except OSError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def notify(message: str, env: dict[str, str]) -> bool:
+    """sd_notify: tell systemd about readiness and the watchdog (no-op outside a notify unit)."""
+    address = env.get("NOTIFY_SOCKET", "")
+    if not address or address[0] not in "/@":
+        return False
+    target = "\0" + address[1:] if address[0] == "@" else address
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode(), target)
+    except OSError:
+        return False
+    return True
+
+
+def restart_dir(state_file: Path) -> Path:
+    return state_file.parent / "requests"
+
+
+def supervisor_pid(state_dir: Path, proc_root: Path = Path("/proc")) -> int | None:
+    """The pid of the supervisor that holds the state folder's lock, or None when none runs."""
+    return procscan.lock_holder(state_dir / LOCK_NAME, proc_root)
+
+
+def _close_pipe(*fds: int) -> None:
+    for fd in fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+@dataclass
+class Child:
+    path: Path
+    options: ServerOptions
+    proc: subprocess.Popen | None = None
+    running_options: ServerOptions | None = None
+    started_at: float = 0.0
+    started_wall: float = 0.0
+    restarts: int = 0
+    failures: int = 0
+    next_start: float = 0.0
+    status: str = "pending"
+    last_error: str = ""
+    last_error_at: float | None = None
+    external_pid: int | None = None
+    memory_wait: bool = False
+    claude: locate.Claude | None = None  # the Claude Code it runs
+    outdated: bool = False
+    login_failed: bool = False
+    remote_disabled: bool = False
+    notified: bool = False
+    pump: threading.Thread | None = None
+    next_idle_check: float = 0.0
+    memory: int | None = None
+    next_memory: float = 0.0
+    is_hub: bool = False
+    label: str = ""
+    server_id: str = ""  # SERVER_VAR of its current (or last) start: marks every process it starts
+    settings_stamp: tuple | None = None  # its settings file, as it was when the server started
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    @property
+    def environment(self) -> str | None:
+        """The name the Claude apps show for it: the one it runs with, else the one it will start
+        with; None when a Remote Control started by hand serves the folder (its name is unknown)."""
+        if self.proc is None and self.external_pid is not None:
+            return None
+        return server_name(self.path, self.running_options or self.options)
+
+
+class Supervisor:
+    def __init__(self, cfg: Config, env: dict[str, str] | None = None, log=None,
+                 clock=time.monotonic, wall=time.time, proc_root=Path("/proc"), run_cmd=subprocess.run):
+        self.cfg = cfg
+        self.env = dict(os.environ) if env is None else env
+        self.log = log or Logger(cfg.supervisor.log_format)
+        self.clock = clock
+        self.wall = wall
+        self.proc_root = proc_root
+        self.run_cmd = run_cmd
+        self.harden = hub.harden
+        self.children: dict[Path, Child] = {}
+        self.hooks: list[subprocess.Popen] = []
+        self.stopping = False
+        self.reload_requested = False
+        self.next_discovery = 0.0
+        self.next_idle_close = 0.0
+        self.locator = locate.Locator(run_cmd)
+        self.claude_found: locate.Claude | None = None
+        self.claude_error = ""
+        self.rejected: list[dict] = []
+        self.opened = activation.load_open(self.open_file)
+        self.handled: list[str] = []  # ids of the latest requests handled, for the CLI
+        self.calls: queue.SimpleQueue = queue.SimpleQueue()
+        # The loop sleeps on this pipe: MCP calls write to it, and so does the C-level signal
+        # handler (signal.set_wakeup_fd), so that Python's handlers only set flags (no lock).
+        self.wake_r, self.wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        weakref.finalize(self, _close_pipe, self.wake_r, self.wake_w)
+        self.main_thread = threading.get_ident()
+        self.mcp: mcp.McpServer | None = None
+        self.mcp_error = ""
+        self.hub_env: dict[str, str] = {}
+        self.lock_fd: int | None = None
+        self.hub_lock: int | None = None  # held while the hub is prepared and while it runs
+        self.last_beat = 0.0
+        self.phase = "starting"  # then "running", then "stopping": systemd's timeouts apply to the others
+        self.over_limit = False
+
+    @property
+    def open_file(self) -> Path:
+        return activation.open_file(self.cfg.paths.state_file)
+
+    @property
+    def hub_child(self) -> Child | None:
+        return self.children.get(self.cfg.paths.hub_dir)
+
+    @property
+    def owner(self) -> str:
+        return str(self.cfg.paths.state_file.parent)
+
+    def save_opened(self) -> None:
+        activation.save_open(self.open_file, self.opened)
+
+    def plain_env(self) -> dict[str, str]:
+        """The environment of whatever the supervisor starts: its own, less HUB_ENV and the Claude
+        configuration it may have been given (projects use the one in [defaults].env, if any)."""
+        return {k: v for k, v in self.env.items() if k not in HUB_ENV and k != CONFIG_DIR_VAR}
+
+    def heartbeat(self) -> None:
+        """Ping systemd's watchdog from inside a wait that may be long (at most once a second); while
+        starting or stopping, also push back systemd's start or stop timeout."""
+        now = time.monotonic()
+        if now - self.last_beat >= 1.0:
+            self.last_beat = now
+            extend = "" if self.phase == "running" else f"\nEXTEND_TIMEOUT_USEC={int(EXTEND_TIMEOUT * 1e6)}"
+            notify("WATCHDOG=1" + extend, self.env)
+
+    def wakeup(self) -> None:
+        """Wake the loop up (from any thread)."""
+        with contextlib.suppress(BlockingIOError):  # full: it wakes up anyway
+            os.write(self.wake_w, b"\0")
+
+    def find_claude(self) -> locate.Claude | None:
+        """The Claude Code to run now (see locate); None, with claude_error, when there is none."""
+        try:
+            found = self.locator(self.cfg.supervisor.claude_bin, self.plain_env(), self.cfg.paths.home)
+        except locate.NotFound as exc:
+            if self.claude_error != str(exc):
+                self.log(str(exc), level="error")
+            self.claude_found, self.claude_error = None, str(exc)
+            return None
+        if self.claude_found is None or (found.path, found.version) != (self.claude_found.path,
+                                                                         self.claude_found.version):
+            self.log(f"Claude Code: {found.describe()}")
+        self.claude_found, self.claude_error = found, ""
+        return found
+
+    # -- processes ---------------------------------------------------------
+    def start(self, child: Child) -> None:
+        sup = self.cfg.supervisor
+        if sup.min_free_memory:
+            available = procscan.mem_available(self.proc_root)
+            if available is not None and available < sup.min_free_memory:
+                if not child.memory_wait:
+                    self.log(f"waiting for memory ({available // 2**20} MiB available)", child.name, "warning")
+                child.memory_wait = True
+                child.status = "waiting for memory"
+                child.next_start = self.clock() + MEMORY_RETRY
+                return
+        child.memory_wait = False
+        claude = self.find_claude()
+        if claude is None:  # nothing to retry quickly: the person has to install or point to it
+            child.last_error, child.last_error_at = self.claude_error, self.wall()
+            self._schedule_retry(child, 0.0, None, needs="claude")
+            return
+        child.server_id = secrets.token_hex(8)
+        env = self.plain_env()
+        env.update((k, v) for k, v in child.options.env if k not in HUB_ENV)  # also refused by the configuration
+        env.update({OWNER_VAR: self.owner, SERVER_VAR: child.server_id})
+        if child.is_hub and not self.prepare_hub(child, env, claude.path):
+            return
+        cmd = build_command(claude.path, child.path, child.options)
+        child.settings_stamp = settings_stamp(child.options)  # before the server reads the file
+        try:
+            child.proc = subprocess.Popen(
+                cmd, cwd=child.path, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", start_new_session=True,
+            )
+        except OSError as exc:
+            child.proc = None
+            child.last_error = f"cannot start: {exc}"
+            child.last_error_at = self.wall()
+            self.log(child.last_error, child.name, "error")
+            self._schedule_retry(child, 0.0, None)
+            return
+        child.last_error = ""  # what went wrong before does not concern this start
+        child.running_options = child.options
+        child.started_at = self.clock()
+        child.started_wall = self.wall()
+        child.status = "running"
+        child.claude = claude
+        child.outdated = False
+        child.login_failed = False
+        child.remote_disabled = False
+        self.log(f"started (pid {child.proc.pid}): {shlex.join(cmd[1:])}", child.name)
+        child.pump = threading.Thread(target=self._pump, args=(child, child.proc), daemon=True)
+        child.pump.start()
+
+    def prepare_hub(self, child: Child, env: dict[str, str], claude: str) -> bool:
+        """Everything the hub runs with: the MCP server, its folder, its own configuration and its
+        settings; `env` gets what its server alone may have. False when it cannot start (safely) yet."""
+        paths = self.cfg.paths
+        self.start_mcp()
+        if self.mcp is None:  # a hub without its tools is of no use: retried with the hub
+            return self._hub_failed(child, self.mcp_error)
+        env.update(self.hub_env, **{CONFIG_DIR_VAR: str(paths.hub_config_dir)}, **hub.FIXED_ENV)
+        self.release_hub()  # not held here (the hub is not running), and a second flock() would conflict
+        try:
+            self.hub_lock = hub.lock(paths)
+        except OSError as exc:
+            return self._hub_failed(child, f"cannot prepare the hub: {exc}")
+        if self.hub_lock is None:  # `login` writes them, or a supervisor with another runtime folder runs this hub
+            return self._hub_failed(child, "the hub's files are in use (by rouseabout login, or by another "
+                                           "supervisor using the same hub): trying again later")
+        try:
+            removed = hub.prepare(paths)
+        except (OSError, hub.HubError) as exc:
+            return self._hub_failed(child, f"cannot prepare the hub: {exc}")
+        if removed:
+            self.log(f"removed from the hub folder, which holds rouseabout's files only: {', '.join(removed)}",
+                     child.name, "warning")
+        logged_in = hub.logged_in(claude, paths.hub_config_dir, self.plain_env(), self.run_cmd)
+        self.heartbeat()
+        if logged_in is False:
+            return self._hub_failed(child, hub.LOGIN_NEEDED, needs="login")
+        try:
+            tools = self.harden(paths, claude, env)
+        except (hub.HubError, OSError) as exc:
+            return self._hub_failed(child, f"hub not started: {exc}")
+        finally:
+            self.heartbeat()
+        missing = [tool for tool in hub.mcp_tools() if tool not in tools]
+        if missing:  # a hub without them could do nothing
+            return self._hub_failed(child, f"hub not started: its sessions would not get rouseabout's tools "
+                                           f"({', '.join(missing)}): see `rouseabout service logs`")
+        try:  # an update in place between the probes and the start: the tools seen may not be the ones run
+            changed = locate.identity(claude) != self.claude_found.identity
+        except OSError:
+            changed = True
+        if changed:
+            return self._hub_failed(child, "Claude Code changed while the hub's tools were checked: checking again")
+        self.log(f"hub sessions get these tools only: {', '.join(tools)}", child.name)
+        if "Read" not in tools:
+            self.log("the probe did not see Read: hub sessions do not load the hub's CLAUDE.md", child.name,
+                     "warning")
+        return True
+
+    def _hub_failed(self, child: Child, error: str, needs: str = "") -> bool:
+        child.last_error = error
+        child.last_error_at = self.wall()
+        self.log(error, child.name, "error")
+        self._schedule_retry(child, 0.0, None, needs=needs)
+        return False
+
+    def release_hub(self) -> None:
+        """Let `login` write the hub's files again: the hub is not running."""
+        if self.hub_lock is not None:
+            os.close(self.hub_lock)
+            self.hub_lock = None
+
+    def _pump(self, child: Child, proc: subprocess.Popen) -> None:
+        # The CLI redraws its status screen in place: log each line once while
+        # it stays among the recent ones, so only changes reach the journal.
+        recent: dict[str, None] = {}
+        name = child.name
+        for raw in proc.stdout:
+            line = clean_line(raw)
+            if not line:
+                continue
+            if LOGIN_RE.search(line) and child.proc is proc:
+                child.login_failed = True
+            if REMOTE_RE.search(line) and child.proc is proc:
+                child.remote_disabled = True
+            if line in recent:
+                recent.pop(line)
+            else:
+                self.log(line, name)
+            recent[line] = None
+            if len(recent) > RECENT_LINES:
+                recent.pop(next(iter(recent)))
+
+    def stop_children(self, children: list[Child]) -> None:
+        """SIGTERM every server at once, then SIGKILL the ones still running, then what they left."""
+        running = []
+        for child in children:
+            proc, child.proc = child.proc, None
+            child.running_options = None
+            if proc is not None and proc.poll() is None:
+                self._signal(proc, signal.SIGTERM)
+                running.append((child, proc))
+        deadline = time.monotonic() + self.cfg.supervisor.stop_timeout
+        for child, proc in running:
+            while proc.poll() is None and time.monotonic() < deadline:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=min(max(deadline - time.monotonic(), 0.01), WAIT_SLICE))
+                self.heartbeat()
+            if proc.poll() is None:
+                self._signal(proc, signal.SIGKILL)
+                proc.wait()
+            self.log("stopped", child.name)
+        if running:
+            self.stop_strays()  # what they started outside their process group, or what ignored SIGTERM
+        if any(child.is_hub for child in children):
+            self.release_hub()
+
+    def marks(self) -> dict[int, tuple[str, int]]:
+        """pid -> (its server's id, its process session), for every process started under this state
+        folder's servers: the servers, their Claude sessions and whatever those started."""
+        found = {}
+        for pid, info in procscan.process_table(self.proc_root).items():
+            if info.state == "Z" or pid == os.getpid():
+                continue
+            env = procscan.env_of(pid, (OWNER_VAR, SERVER_VAR), self.proc_root)
+            if env.get(OWNER_VAR) == self.owner:
+                found[pid] = (env.get(SERVER_VAR, ""), info.sid)
+        return found
+
+    def strays(self) -> dict[int, str]:
+        """pid -> server id of the marked processes whose server does not run: left by a server that
+        exited, was stopped or killed, or by a supervisor that died (its servers and all they started)."""
+        running = {c.server_id for c in self.children.values() if c.proc is not None and c.server_id}
+        return {pid: server for pid, (server, _sid) in sorted(self.marks().items()) if server not in running}
+
+    def stop_strays(self) -> list[int]:
+        """SIGTERM the strays, SIGKILL what is left after stop_timeout; again for what they started
+        meanwhile (a few passes); the pids found."""
+        signalled: set[int] = set()
+        for _ in range(STRAY_ROUNDS):
+            found = {pid: server for pid, server in self.strays().items() if pid not in signalled}
+            if not found:
+                break
+            self.log(f"stopping {len(found)} process(es) left by servers that are gone: "
+                     f"{', '.join(map(str, found))}", level="warning")
+            for pid in found:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGTERM)
+            self._wait_gone(list(found), self.cfg.supervisor.stop_timeout)
+            for pid, server in found.items():  # still the same stray: its number may have gone to another process
+                marks = procscan.env_of(pid, (OWNER_VAR, SERVER_VAR), self.proc_root)
+                same = marks.get(OWNER_VAR) == self.owner and marks.get(SERVER_VAR, "") == server
+                if same and procscan.alive(pid, self.proc_root):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+            self._wait_gone(list(found), STRAY_KILL_WAIT)
+            signalled |= set(found)
+        return sorted(signalled)
+
+    def _wait_gone(self, pids: list[int], seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and any(procscan.alive(pid, self.proc_root) for pid in pids):
+            time.sleep(STRAY_POLL)
+            self.heartbeat()
+
+    @staticmethod
+    def _signal(proc: subprocess.Popen, sig: int) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, sig)
+
+    def _schedule_retry(self, child: Child, ran: float, code: int | None, needs: str = "") -> None:
+        """Start it again later. `needs`: what only the person can fix (a key of NEEDS), or ""."""
+        sup = self.cfg.supervisor
+        if child.is_hub:
+            self.release_hub()
+        if ran >= sup.healthy_after:
+            child.failures = 0
+            child.notified = False
+        child.failures += 1
+        # When it needs the person, quick retries cannot help: wait the longest delay. The exponent is
+        # capped: a float overflows after about a thousand failures in a row.
+        delay = sup.backoff_max if needs else min(sup.backoff_base * 2 ** min(child.failures - 1, 32),
+                                                  sup.backoff_max)
+        child.next_start = self.clock() + delay
+        child.status = (f"{NEEDS[needs]}, " if needs else "") + f"retry in {format_duration(delay)}"
+        self.log(f"retrying in {format_duration(delay)}", child.name)
+        if sup.on_failure and not child.notified and (needs or child.failures == sup.on_failure_after):
+            child.notified = True
+            self._run_hook(child, code, needs or "exit")
+
+    def _run_hook(self, child: Child, code: int | None, reason: str) -> None:
+        values = {"name": child.name, "path": str(child.path), "code": "" if code is None else str(code),
+                  "failures": str(child.failures), "reason": reason}
+        try:
+            argv = [part.format(**values) for part in shlex.split(self.cfg.supervisor.on_failure)]
+            self.hooks.append(subprocess.Popen(argv, env=self.plain_env(), stdin=subprocess.DEVNULL,
+                                               start_new_session=True))
+        except (ValueError, KeyError, IndexError, OSError) as exc:
+            self.log(f"on_failure command failed: {exc}", child.name, "error")
+            return
+        self.log(f"on_failure command started: {shlex.join(argv)}", child.name)
+
+    # -- loop --------------------------------------------------------------
+    def reap(self) -> None:
+        self.hooks = [h for h in self.hooks if h.poll() is None]
+        exited = False
+        for child in self.children.values():
+            proc = child.proc
+            if proc is None or proc.poll() is None:
+                continue
+            child.pump.join(PUMP_JOIN)  # read its last lines, which may report a missing login
+            exited = True
+            child.proc = None
+            child.running_options = None
+            child.restarts += 1
+            ran = self.clock() - child.started_at
+            child.last_error_at = self.wall()
+            # Both need the user: retried at the longest delay, and on_failure runs at once. Remote
+            # Control not enabled: what claude printed, or what its configuration records.
+            remote_off = child.remote_disabled or not hub.remote_enabled(
+                self.cfg.paths.hub_config_dir if child.is_hub else self.cfg.paths.claude_json.parent)
+            needs = "login" if child.login_failed else "remote" if remote_off else ""
+            if needs == "login":
+                child.last_error = hub.LOGIN_NEEDED if child.is_hub else LOGIN_ERROR
+            elif needs == "remote":
+                child.last_error = hub.REMOTE_NEEDED if child.is_hub else REMOTE_ERROR
+            else:
+                child.last_error = f"exited with code {proc.returncode} after {format_duration(ran)}"
+            self.log(child.last_error, child.name, "error" if needs else "warning")
+            self._schedule_retry(child, ran, proc.returncode, needs)
+        if exited:
+            self.stop_strays()  # its sessions may outlive it
+
+    def check_updates(self) -> None:
+        """Flag servers started before a Claude Code update; restart idle ones in "idle" mode."""
+        current = self.find_claude()
+        if current is None:
+            return
+        for child in self.children.values():
+            if child.proc is None or child.claude is None or child.claude.identity == current.identity:
+                child.outdated = False  # also when an update was undone
+                continue
+            if not child.outdated:
+                child.outdated = True
+                self.log(f"Claude Code updated ({child.claude.version or '?'} -> {current.version or '?'})",
+                         child.name)
+            if self.cfg.supervisor.restart_on_update != "idle" or self.clock() < child.next_idle_check:
+                continue
+            child.next_idle_check = self.clock() + IDLE_CHECK_EVERY
+            idle = self.idle_for(child)
+            if idle is None or idle < self.cfg.supervisor.idle_after:
+                continue
+            self.log("restarting on the new Claude Code version (its sessions are idle)", child.name)
+            self.stop_children([child])
+            child.restarts += 1
+            child.next_start = self.clock()
+
+    def idle_for(self, child: Child, marks: dict[int, tuple[str, int]] | None = None) -> float | None:
+        """Seconds the server's sessions have been idle, or None while the server works.
+
+        It works while something it started runs outside its sessions' own process session:
+        Claude Code runs every command of a session in a process session of its own, where
+        whatever the command leaves in the background stays, while a session's helpers (its
+        MCP servers) stay in the session's. A session whose folder cannot be read counts as
+        working too. Otherwise the server is idle since the latest of: a transcript change in
+        the project folder or in a session's folder (a worktree), the server's start, and the
+        time it was opened or refreshed.
+        """
+        marks = self.marks() if marks is None else marks
+        server = child.proc.pid
+        sessions = procscan.children_of(server, self.proc_root)
+        inside = {server} | {marks[pid][1] for pid in sessions if pid in marks}
+        if any(sid not in inside for started_by, sid in marks.values() if started_by == child.server_id):
+            return None
+        folders = {child.path}
+        for session in sessions:
+            cwd = procscan.cwd_of(session, self.proc_root)
+            if cwd is None:
+                return None
+            folders.add(Path(cwd))
+        paths = self.cfg.paths  # the hub's sessions write their transcripts in its own configuration
+        root = paths.hub_config_dir / "projects" if child.is_hub else paths.transcripts_root
+        opened = self.opened.get(child.path, 0.0)
+        latest = max([last_activity(self.cfg, folder, root) or 0.0 for folder in folders]
+                     + [child.started_wall, opened])
+        return max(self.wall() - latest, 0.0)
+
+    def reload_config(self, apply: bool) -> None:
+        try:
+            new = load_config(self.cfg.paths.config_file, self.env)
+        except ConfigError as exc:
+            self.log(f"configuration not reloaded, keeping the previous one: {exc}", level="error")
+            return
+        new.paths.state_file = self.cfg.paths.state_file
+        if isinstance(self.log, Logger):
+            self.log.fmt = new.supervisor.log_format
+        if new.hub.port != self.cfg.hub.port and self.mcp is not None:
+            self.log("hub.port changed: restart the service to apply it (systemctl --user restart rouseabout)",
+                     level="warning")
+        self.cfg = new
+        self.log("configuration reloaded" + (" (applying changes)" if apply else ""))
+        self.sync(apply)
+
+    def sync(self, apply: bool = False) -> bool:
+        """Match the servers to discovery and the open set; False when discovery could not run."""
+        hub_dir = self.cfg.paths.hub_dir
+        master = self.children.get(hub_dir)
+        if master is None:  # the master always runs
+            master = self.children[hub_dir] = Child(hub_dir, self.cfg.hub_options(), is_hub=True, label="hub")
+        self._update_options(master, self.cfg.hub_options(), apply)
+        try:
+            candidates = discover(self.cfg, opened=set(self.opened))
+        except DiscoveryError as exc:
+            self.log(f"discovery skipped: {exc}", level="warning")
+            return False
+        states = {c.path: c for c in candidates}
+        gone = [path for path in self.opened if path not in states or states[path].state != "open"]
+        for path in gone:
+            reason = states[path].reason if path in states else "no longer found under the roots"
+            self.log(f"no longer eligible ({reason}): closed", path.name)
+            del self.opened[path]
+        if gone:
+            self.save_opened()
+        self.stop_children([self.children.pop(path) for path in list(self.children)
+                            if path != hub_dir and path not in self.opened])
+        for path in self.opened:
+            candidate = states[path]
+            child = self.children.get(path)
+            if child is None:
+                child = self.children[path] = Child(path, candidate.options)
+            self._update_options(child, candidate.options, apply)
+            child.label = candidate.label
+        self._keep_to_limit()
+        return True
+
+    def _servers(self) -> int:
+        """Servers counted by max_servers: the hub, and every started project."""
+        return 1 + sum(not c.is_hub for c in self.children.values())
+
+    def _keep_to_limit(self) -> None:
+        """More started projects than max_servers allows (restored after a restart, or a lowered
+        limit): close the ones not running, oldest first, then the idle ones; never working ones."""
+        limit = self.cfg.discovery.max_servers
+        excess = self._servers() - limit if limit else 0
+        if excess <= 0:
+            self.over_limit = False
+            return
+        projects = [c for c in self.children.values() if not c.is_hub]
+        waiting = sorted((c for c in projects if c.proc is None and c.external_pid is None),
+                         key=lambda c: self.opened.get(c.path, 0.0))
+        for child in waiting[:excess]:
+            self.close(child, f"closed: max_servers ({limit}) reached")
+        excess -= min(excess, len(waiting))
+        for _idle, child in self._idlest(excess):
+            self.close(child, f"closed: max_servers ({limit}) reached")
+        if self._servers() > limit and not self.over_limit:
+            self.log(f"more servers than max_servers ({limit}): their sessions work, so they close once idle",
+                     level="warning")
+        self.over_limit = self._servers() > limit
+
+    def _idlest(self, count: int) -> list[tuple[float, Child]]:
+        """Up to `count` started projects idle at least idle_after, idlest first."""
+        if count <= 0:
+            return []
+        marks = self.marks()
+        idle = [(self._idle_or_none(c, marks), c) for c in self.children.values()
+                if not c.is_hub and c.path in self.opened]
+        idle = [(t, c) for t, c in idle if t is not None and t >= self.cfg.supervisor.idle_after]
+        return sorted(idle, key=lambda pair: pair[0], reverse=True)[:count]
+
+    def _update_options(self, child: Child, options: ServerOptions, apply: bool) -> None:
+        if apply and child.proc is not None and (child.running_options != options or self.settings_changed(child)):
+            self.log("options or settings file changed, restarting", child.name)
+            self.stop_children([child])
+            child.next_start = self.clock()
+        child.options = options
+
+    def reject(self, data: dict, reason: str) -> None:
+        self.log(f"{data.get('action')} refused: {reason}", Path(str(data.get("path"))).name, "warning")
+        self.rejected.append({"id": data.get("id"), "path": data.get("path"), "reason": reason, "at": self.wall()})
+        del self.rejected[:-REJECTED_KEPT]
+
+    def close(self, child: Child, why: str) -> None:
+        self.stop_children([child])
+        del self.children[child.path]
+        del self.opened[child.path]  # only opened projects are ever closed
+        self.save_opened()
+        self.log(why, child.name)
+
+    def _idle_or_none(self, child: Child, marks: dict[int, tuple[str, int]]) -> float | None:
+        """idle_for, with servers not running (waiting to retry) counted as idle forever."""
+        if child.proc is None:
+            return None if child.external_pid is not None else float("inf")
+        return self.idle_for(child, marks)
+
+    def open_path(self, path: Path, candidates: list | None = None) -> str | None:
+        """Start an eligible project (or refresh it); the reason it was refused, or None.
+        `candidates`: a discovery made just now, else it is run here."""
+        if candidates is None:
+            try:  # never trust the request alone
+                candidates = discover(self.cfg, opened=set(self.opened))
+            except DiscoveryError as exc:
+                return str(exc)
+        candidate = next((c for c in candidates if c.path == path), None)
+        if candidate is None or not candidate.eligible:
+            return candidate.reason if candidate else "not a project found under the roots"
+        if path not in self.children:
+            limit = self.cfg.discovery.max_servers
+            excess = self._servers() + 1 - limit if limit else 0
+            room = self._idlest(excess)
+            if len(room) < excess:
+                return f"max_servers ({limit}) reached and no started project is idle"
+            for _idle, child in room:
+                self.close(child, f"closed to make room for {path.name}")
+        self.opened[path] = self.wall()
+        self.save_opened()
+        child = self.children.get(path)
+        if child is None:
+            child = self.children[path] = Child(path, candidate.options, label=candidate.label)
+            child.next_start = self.clock()
+            self.log("started on request", path.name)
+        else:
+            if child.proc is None and child.external_pid is None:
+                child.next_start = self.clock()  # asked for again: do not wait for the backoff
+            self.log("start request refreshed its idle time", path.name)
+        return None
+
+    def close_path(self, path: Path, force: bool) -> str | None:
+        """Close a started project (a server started by hand is left running); the reason it was
+        refused, or None."""
+        child = self.children.get(path)
+        if child is not None and child.is_hub:
+            return "the hub is never closed"
+        if child is None or path not in self.opened:
+            return "not started"
+        if not force and child.proc is not None and self.idle_for(child) is None:
+            return "its sessions are working: wait, or use --force"
+        self.close(child, "closed on request")
+        return None
+
+    def open_project(self, data: dict) -> None:
+        reason = self.open_path(Path(str(data.get("path"))))
+        if reason:
+            self.reject(data, reason)
+
+    def close_project(self, data: dict) -> None:
+        reason = self.close_path(Path(str(data.get("path"))), data.get("force") is True)
+        if reason:
+            self.reject(data, reason)
+
+    # -- the hub's MCP tools (run in the loop, see submit) ------------------------------
+    def submit(self, fn):
+        """Run `fn` in the supervisor's loop and return its result (at once from the loop itself)."""
+        if threading.get_ident() == self.main_thread:
+            return fn()
+        future: Future = Future()
+        self.calls.put((fn, future))
+        self.wakeup()
+        try:
+            return future.result(timeout=self.call_timeout())
+        except TimeoutError:
+            if future.cancel():  # the caller is told it failed: the loop must not run it later
+                raise mcp.ToolError("the supervisor did not answer in time: nothing was done") from None
+        if future.done():  # finished meanwhile
+            return future.result()
+        raise mcp.ToolError("the supervisor is still at it (stopping servers takes time): check list_sessions "
+                            "in a moment") from None
+
+    def call_timeout(self) -> float:
+        """How long an MCP call waits: at least long enough for one stop (servers, then strays)."""
+        stop = self.cfg.supervisor.stop_timeout + STRAY_KILL_WAIT
+        return max(CALL_TIMEOUT, (STRAY_ROUNDS + 1) * stop + 30)
+
+    def run_calls(self) -> None:
+        while True:
+            try:
+                fn, future = self.calls.get_nowait()
+            except queue.Empty:
+                return
+            if not future.set_running_or_notify_cancel():
+                continue  # given up by its caller
+            try:
+                future.set_result(fn())
+            except Exception as exc:  # reported to the caller (a ToolError, or a bug)
+                future.set_exception(exc)
+
+    def _candidates(self) -> list:
+        try:
+            return discover(self.cfg, opened=set(self.opened))
+        except DiscoveryError as exc:
+            raise mcp.ToolError(str(exc)) from None
+
+    def tool_projects(self) -> dict:
+        projects, blocked = [], []
+        for c in self._candidates():
+            if c.eligible:
+                child = self.children.get(c.path)
+                entry = {"name": c.label, "path": str(c.path), "state": c.state,
+                         "running": child is not None and (child.proc is not None or child.external_pid is not None)}
+                if child is not None and child.proc is None and child.external_pid is not None:
+                    entry["started_by_hand"] = True
+                projects.append(entry)
+            else:
+                fix = f"ask the user to run `rouseabout trust {shlex.quote(str(c.path))}` in a terminal" \
+                    if c.reason.startswith("untrusted") else c.reason
+                blocked.append({"name": c.label, "path": str(c.path), "reason": fix})
+        return {"projects": projects, "cannot_start": blocked}
+
+    def tool_open(self, project: str) -> dict:
+        candidates = self._candidates()
+        try:
+            candidate = activation.resolve(project, candidates, self.cfg.paths.home, self.cfg.paths.home)
+        except activation.ResolveError as exc:
+            raise mcp.ToolError(str(exc)) from None
+        already = candidate.state == "open" and candidate.path in self.children
+        asked = self.wall()
+        reason = self.open_path(candidate.path, candidates)
+        if reason:
+            raise mcp.ToolError(f"{candidate.label}: {reason}")
+        child = self.children[candidate.path]
+        return {"project": candidate.label, "path": candidate.path, "asked": asked, "already_open": already,
+                "environment": child.environment}
+
+    def tool_ready(self, path: Path, asked: float) -> str:
+        """"ready", "starting", or what went wrong with the server of an opened project."""
+        child = self.children.get(path)
+        if child is None:
+            return "closed before it was up"
+        if child.proc is None and child.external_pid is not None:
+            return "ready"  # served by a Remote Control started by hand
+        if self.settings_changed(child):
+            return f"{SETTINGS_CHANGED}: stop it with force, then start it again"
+        if child.proc is not None:
+            return "ready" if self.wall() - child.started_wall >= hub.READY_AFTER else "starting"
+        if child.last_error_at is not None and child.last_error_at >= asked:
+            return child.last_error
+        return "starting"
+
+    def tool_sessions(self) -> dict:
+        servers = []
+        idle_stop = self.cfg.supervisor.idle_stop
+        marks = self.marks()
+        for c in sorted(self.children.values(), key=lambda c: str(c.path)):
+            idle = self.idle_for(c, marks) if c.proc is not None else None
+            opened = c.path in self.opened and not c.is_hub
+            entry = {"name": c.label or c.name, "path": str(c.path), "state": "hub" if c.is_hub else "open",
+                     "environment": c.environment,
+                     "status": c.status, "pid": c.proc.pid if c.proc else c.external_pid,
+                     "up_seconds": round(self.wall() - c.started_wall) if c.proc else None,
+                     "memory_mib": c.memory // 2**20 if c.memory else None,
+                     "idle_seconds": None if idle is None else round(idle),
+                     "working": c.proc is not None and idle is None,
+                     # the Claude Code it runs: an older one until it restarts after an update
+                     "claude_version": c.claude.version or None if c.proc and c.claude else None,
+                     "outdated": c.proc is not None and c.outdated}
+            if c.proc is None and c.external_pid is not None:
+                entry["started_by_hand"] = True
+            if opened and idle_stop is not None:
+                entry["closes_in_seconds"] = None if idle is None else max(round(idle_stop - idle), 0)
+            servers.append(entry)
+        claude = ({"path": self.claude_found.path, "version": self.claude_found.version} if self.claude_found
+                  else {"error": self.claude_error} if self.claude_error else None)
+        return {"claude": claude, "sessions": servers}
+
+    def tool_stop(self, project: str, force: bool) -> dict:
+        paths = list(self.children)
+        exact = [path for path, child in self.children.items() if child.label == project]  # "hub" is the hub
+        found = exact or activation.match(project, paths, self.cfg.paths.home, self.cfg.paths.home)
+        if len(found) != 1:
+            names = ", ".join(self.children[p].label or p.name for p in found)
+            raise mcp.ToolError(f"{project} names several servers: {names}" if found else
+                                f"no running server for {project}: see list_sessions")
+        child = self.children[found[0]]
+        by_hand = child.proc is None and child.external_pid
+        reason = self.close_path(found[0], force)
+        if reason:
+            raise mcp.ToolError(f"{project}: {reason}")
+        if by_hand:
+            return {"project": project, "status": "closed",
+                    "note": f"its server was started by hand (pid {by_hand}) and keeps running"}
+        return {"project": project, "status": "stopped"}
+
+    def start_mcp(self) -> None:
+        """The hub's MCP server on 127.0.0.1, with a token only the hub server gets. When it cannot
+        listen (hub.port taken), mcp_error says why and the hub, which tries again, does not start."""
+        if self.mcp is not None:
+            return
+        token = secrets.token_urlsafe(32)
+        try:
+            self.mcp = mcp.McpServer(self.cfg.hub.port, token, hub.HubTools(self).tools(),
+                                     instructions=hub.CLAUDE_MD, log=self.log)
+        except OSError as exc:
+            self.mcp_error = f"cannot start the hub's MCP server on 127.0.0.1:{self.cfg.hub.port}: {exc}"
+            return
+        self.mcp.start()
+        self.mcp_error = ""
+        self.hub_env = {hub.URL_VAR: self.mcp.url, hub.TOKEN_VAR: token}
+        self.log(f"hub MCP server listening on {self.mcp.url}")
+
+    def handle_requests(self) -> bool:
+        """Process the CLI's requests (restart, apply, open, close). Returns True for apply."""
+        folder = restart_dir(self.cfg.paths.state_file)
+        apply = False
+        if not private_dir(folder):
+            return apply
+        for request in sorted(folder.glob("*.json")):  # not the files request() is still writing
+            try:
+                data = json.loads(request.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            request.unlink(missing_ok=True)  # first: a request that breaks the loop is not read again
+            if not isinstance(data, dict):
+                data = {}
+            age = time.time() - int(request.name.split("-", 1)[0]) / 1e9 if request.name[0].isdigit() else 0.0
+            if age > REQUEST_MAX_AGE:  # its command gave up long ago (the supervisor was down)
+                self.log(f"dropped a {data.get('action')} request left for {format_duration(age)}", level="warning")
+                continue
+            action = data.get("action")
+            if action == "apply":
+                apply = True
+            elif action == "open":
+                self.open_project(data)
+            elif action == "close":
+                self.close_project(data)
+            elif action == "restart":
+                self.restart_project(data)
+            else:
+                self.log(f"unknown request ignored: {action!r}", level="warning")
+            if isinstance(data.get("id"), str):
+                self.handled.append(data["id"])
+                del self.handled[:-REJECTED_KEPT]
+        return apply
+
+    def restart_project(self, data: dict) -> None:
+        targets = list(self.children.values()) if data.get("all") is True else \
+            [c for c in self.children.values() if str(c.path) == data.get("path")]
+        if not targets:
+            self.log(f"restart requested for an unknown project: {data.get('path')}", level="warning")
+        for child in targets:
+            if child.proc is None and child.external_pid is not None:
+                self.log(f"not restarted: served by a Remote Control started by hand (pid {child.external_pid})",
+                         child.name, "warning")
+                continue
+            self.log("restart requested", child.name)
+            if child.proc is not None:
+                self.stop_children([child])
+                child.restarts += 1
+            child.failures = 0
+            child.next_start = self.clock()
+
+    def close_idle(self) -> None:
+        """Close the opened servers whose sessions have been idle for idle_stop."""
+        limit = self.cfg.supervisor.idle_stop
+        if limit is None or self.clock() < self.next_idle_close:
+            return
+        self.next_idle_close = self.clock() + IDLE_CHECK_EVERY
+        marks = self.marks()
+        for child in list(self.children.values()):
+            if child.is_hub or child.path not in self.opened or child.proc is None:
+                continue  # a server run by hand (served manually) is left to the user
+            idle = self.idle_for(child, marks)
+            if idle is not None and idle >= limit:
+                self.close(child, f"closed after {format_duration(idle)} idle")
+
+    def launch_due(self) -> None:
+        """Start the servers that are due. A project only while discovery still finds it eligible, and
+        not while a Remote Control started by hand serves its folder (the hub is always rouseabout's)."""
+        now = self.clock()
+        for child in self.children.values():  # a server started by hand that stopped: rouseabout's turn
+            pid = child.external_pid
+            if child.proc is None and pid is not None and procscan.cwd_of(pid, self.proc_root) != str(child.path):
+                child.external_pid = None
+                child.next_start = now
+        due = [c for c in self.children.values() if c.proc is None and c.external_pid is None and now >= c.next_start]
+        if any(not c.is_hub for c in due):
+            if self.sync():  # a project may have stopped being eligible since the last discovery
+                due = [c for c in self.children.values()
+                       if c.proc is None and c.external_pid is None and now >= c.next_start]
+            else:  # cannot tell: projects wait for the next discovery
+                for child in due:
+                    if not child.is_hub:
+                        child.next_start = now + self.cfg.discovery.interval
+                due = [c for c in due if c.is_hub]
+        projects = {c.path for c in due if not c.is_hub}
+        external = procscan.find_external_servers(projects, os.getpid(), self.proc_root,
+                                                  (OWNER_VAR, self.owner)) if projects else {}
+        for child in sorted(due, key=lambda c: str(c.path)):
+            if child.path in external:
+                self.log(f"already served by a Remote Control started by hand (pid {external[child.path]})",
+                         child.name)
+                child.external_pid = external[child.path]
+                child.status = "served manually"
+                continue
+            self.start(child)
+
+    def step(self) -> None:
+        self.reap()
+        apply = self.handle_requests()
+        self.run_calls()
+        now = self.clock()
+        if self.reload_requested or apply:
+            self.reload_requested = False
+            self.next_discovery = now + self.cfg.discovery.interval
+            self.reload_config(apply)
+        elif now >= self.next_discovery:
+            self.next_discovery = now + self.cfg.discovery.interval
+            self.sync()
+            self.stop_strays()
+        self.check_updates()
+        self.close_idle()
+        self.launch_due()
+        self.write_state()
+
+    def refresh_memory(self, child: Child, marks) -> int | None:
+        """The memory of a running server, its sessions and all they started (also what left its
+        process tree), read at most every MEMORY_EVERY. `marks()` gives Supervisor.marks."""
+        pid = child.proc.pid if child.proc else child.external_pid
+        if pid is None:
+            child.memory = None
+        elif self.clock() >= child.next_memory:
+            child.next_memory = self.clock() + MEMORY_EVERY
+            also = [p for p, (server, _sid) in marks().items() if server == child.server_id] if child.proc else []
+            child.memory = procscan.memory_of(pid, self.proc_root, also)
+        return child.memory
+
+    @staticmethod
+    def settings_changed(child: Child) -> bool:
+        """True when a running server's settings file changed after it started: Claude Code reads it
+        once, and then starts no session there until the server is restarted."""
+        options = child.running_options
+        return child.proc is not None and options is not None and settings_stamp(options) != child.settings_stamp
+
+    def write_state(self) -> None:
+        now_mono, now_wall = self.clock(), self.wall()
+        names = labels(list(self.children))
+        found: list[dict] = []
+
+        def marks():  # read once, and only when a memory reading is due
+            if not found:
+                found.append(self.marks())
+            return found[0]
+
+        state = {
+            "pid": os.getpid(),
+            "updated_at": now_wall,
+            "config_file": str(self.cfg.paths.config_file),
+            "idle_stop": self.cfg.supervisor.idle_stop,
+            "rejected": self.rejected,
+            "handled": self.handled,
+            "claude": ({"path": self.claude_found.path, "version": self.claude_found.version}
+                       if self.claude_found else {"error": self.claude_error} if self.claude_error else None),
+            "projects": [
+                {
+                    "name": c.name,
+                    "label": c.label or names[c.path],
+                    "path": str(c.path),
+                    "hub": c.is_hub,
+                    "opened_at": self.opened.get(c.path),
+                    "pid": c.proc.pid if c.proc else c.external_pid,
+                    "environment": c.environment,
+                    "status": c.status,
+                    "since": now_wall - (now_mono - c.started_at) if c.proc else None,
+                    "restarts": c.restarts,
+                    "last_error": c.last_error,
+                    "last_error_at": c.last_error_at,
+                    "options": c.options.as_dict(),
+                    "restart_pending": c.proc is not None and c.running_options != c.options,
+                    "settings_changed": self.settings_changed(c),
+                    "claude_version": c.claude.version if c.proc and c.claude else None,
+                    "outdated": c.proc is not None and c.outdated,
+                    "memory": self.refresh_memory(c, marks),
+                }
+                for c in sorted(self.children.values(), key=lambda c: str(c.path))
+            ],
+        }
+        path = self.cfg.paths.state_file
+        private_dir(path.parent, create=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def shutdown(self) -> None:
+        self.phase = "stopping"
+        if self.mcp is not None:
+            self.mcp.stop()
+            self.mcp = None
+        self.run_calls()  # answer what is queued: the servers are still there
+        self.stop_children(list(self.children.values()))
+        self.stop_strays()  # nothing started by a server outlives the supervisor
+        self.cfg.paths.state_file.unlink(missing_ok=True)
+
+    def pause(self, tick: float) -> None:
+        """Wait for the next tick, or less when a CLI request (a signal) or an MCP call arrives."""
+        select.select([self.wake_r], [], [], tick)
+        with contextlib.suppress(BlockingIOError):
+            os.read(self.wake_r, 1 << 16)  # all of it (what a pipe holds); more only wakes the next pause
+
+    def run(self, tick: float = 1.0, sleep=None) -> None:
+        sleep = sleep or self.pause
+        self.main_thread = threading.get_ident()
+        # The handlers only set flags: a lock taken in a handler could be the one the loop holds.
+        # The wake-up comes from the C-level handler, which writes to the pipe the loop sleeps on.
+        signal.signal(signal.SIGTERM, self._on_stop)
+        signal.signal(signal.SIGINT, self._on_stop)
+        signal.signal(signal.SIGHUP, self._on_reload)
+        signal.signal(signal.SIGUSR1, lambda *_: None)  # CLI requests: only the wake-up
+        private_dir(self.cfg.paths.state_file.parent, create=True)  # fail before starting any server
+        self.lock_fd = acquire_lock(self.cfg.paths.state_file.parent)
+        wakeup_fd = signal.set_wakeup_fd(self.wake_w, warn_on_full_buffer=False)  # put back when it stops
+        self.log(f"supervisor started (pid {os.getpid()}, config {self.cfg.paths.config_file})")
+        try:
+            self.stop_strays()  # left by a supervisor that died without stopping its servers
+            self.start_mcp()
+            # Ready once requests can be taken: the hub's start, which waits for claude, comes after.
+            self.write_state()
+            notify("READY=1", self.env)
+            self.phase = "running"
+            while not self.stopping:
+                self.step()
+                notify("WATCHDOG=1", self.env)
+                sleep(tick)
+        finally:
+            self.shutdown()
+            os.close(self.lock_fd)
+            self.lock_fd = None
+            signal.set_wakeup_fd(wakeup_fd)
+            self.log("supervisor stopped")
+
+    def _on_stop(self, *_):
+        self.stopping = True
+
+    def _on_reload(self, *_):
+        self.reload_requested = True
+
+
+def request(state_file: Path, payload: dict) -> str:
+    """Queue a request for the running supervisor (read by handle_requests); returns its id."""
+    folder = restart_dir(state_file)
+    private_dir(state_file.parent)
+    private_dir(folder, create=True)
+    key = payload.get("path") or payload.get("action") or "all"
+    # Readable, but short: a file name has at most 255 bytes, a project path can be longer.
+    stem = f"{time.time_ns()}-{secrets.token_hex(4)}-{encode_project_path(str(key))[-80:]}"
+    partial = folder / f"{stem}.tmp"  # the supervisor only reads *.json: it never sees half a request
+    partial.write_text(json.dumps({**payload, "id": stem}), encoding="utf-8")
+    partial.replace(folder / f"{stem}.json")
+    return stem

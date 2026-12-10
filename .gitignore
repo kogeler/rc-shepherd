@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 .venv/
 __pycache__/
 .coverage
@@ -7,3 +9,5 @@ build/
 .kill-test.log
 .migration.log
 coverage/
+
+tmp/

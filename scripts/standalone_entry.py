@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 """Entry point of the standalone executable (see build_standalone.py)."""
 
 import os
@@ -14,7 +16,7 @@ if getattr(sys, "frozen", False):
     else:
         os.environ["LD_LIBRARY_PATH"] = original
 
-from rc_shepherd.cli import main
+from rouseabout.cli import main
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 """Release metadata used by CI and the release workflow. The version lives in .version.
 
   check --base X.Y.Z (--published | --latest-release X.Y.Z)
@@ -20,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-REPOSITORY_URL = "https://github.com/kogeler/rc-shepherd"
+REPOSITORY_URL = "https://github.com/kogeler/rouseabout"
 
 
 class MetaError(ValueError):
@@ -63,6 +65,8 @@ def check(base: str, published: bool, latest_release: str | None, root: Path = R
         if latest_release is None:
             raise MetaError("an unpublished version needs --latest-release")
         base = latest_release
+    elif latest_release is not None and parse(latest_release, "latest release") > parse(base, "base version"):
+        base = latest_release  # a raised version must also exceed what is already published
     if parse(version, ".version") <= parse(base, "comparison base"):
         raise MetaError(f".version must be raised: it is {version}, the comparison base is {base}")
     return f"ok .version raised: {base} -> {version}"

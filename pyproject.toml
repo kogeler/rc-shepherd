@@ -1,14 +1,17 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 [build-system]
 # Pinned: install.sh installs it by hash from requirements/build.txt (same version).
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "rc-shepherd"
+name = "rouseabout"
 dynamic = ["version"]
-description = "Keep Claude Code Remote Control servers running for your projects (unofficial), so you can pick them up from the Claude app at any time."
+description = "Start any of your Claude Code projects from the Claude app: a restricted hub session starts, tracks and stops their Remote Control servers (unofficial)."
 readme = "README.md"
 license = "MIT"
+authors = [{ name = "kogeler" }]
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
@@ -30,31 +33,31 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kogeler/rc-shepherd"
-Changelog = "https://github.com/kogeler/rc-shepherd/blob/main/CHANGELOG.md"
-Security = "https://github.com/kogeler/rc-shepherd/security/policy"
+Homepage = "https://github.com/kogeler/rouseabout"
+Changelog = "https://github.com/kogeler/rouseabout/blob/main/CHANGELOG.md"
+Security = "https://github.com/kogeler/rouseabout/security/policy"
 
 [project.scripts]
-rc-shepherd = "rc_shepherd.cli:main"
+rouseabout = "rouseabout.cli:main"
 
 # The version lives in the root .version file; the wheel and the standalone executable
-# carry a copy as rc_shepherd/.version.
+# carry a copy as rouseabout/.version.
 [tool.hatch.version]
 path = ".version"
 pattern = "^(?P<version>\\d+\\.\\d+\\.\\d+)$"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/rc_shepherd"]
+packages = ["src/rouseabout"]
 
 [tool.hatch.build.targets.wheel.force-include]
-".version" = "rc_shepherd/.version"
+".version" = "rouseabout/.version"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"
 
 [tool.coverage.run]
-source = ["rc_shepherd"]
+source = ["rouseabout"]
 branch = true
 data_file = ".venv/.coverage"
 

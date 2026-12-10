@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Build the one-file rc-shepherd executable for this Linux machine (amd64 or arm64).
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+"""Build the one-file rouseabout executable for this Linux machine (amd64 or arm64).
 
 Run with the Python that has requirements/standalone.txt installed; the result is
-dist/rc-shepherd-linux-<arch>. RC_SHEPHERD_BUILD_VERSION stamps a pull request
+dist/rouseabout-linux-<arch>. ROUSEABOUT_BUILD_VERSION stamps a pull request
 candidate (X.Y.Z-prN.gSHA, where X.Y.Z is .version) instead of .version itself.
 """
 
@@ -15,7 +17,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-CANDIDATE_ENV = "RC_SHEPHERD_BUILD_VERSION"
+CANDIDATE_ENV = "ROUSEABOUT_BUILD_VERSION"
 ARCHITECTURES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
@@ -23,7 +25,7 @@ def artifact_name(system: str = sys.platform, machine: str = platform.machine())
     arch = ARCHITECTURES.get(machine.lower())
     if system != "linux" or arch is None:
         raise SystemExit(f"unsupported standalone target: {system}/{machine}")
-    return f"rc-shepherd-linux-{arch}"
+    return f"rouseabout-linux-{arch}"
 
 
 def version_file(work: Path) -> Path:
@@ -46,7 +48,7 @@ def main() -> int:
     name = artifact_name()
     dist = REPO / "dist"
     work = REPO / "build" / "standalone"
-    package = REPO / "src" / "rc_shepherd"
+    package = REPO / "src" / "rouseabout"
     PyInstaller.__main__.run([
         str(REPO / "scripts" / "standalone_entry.py"),
         "--name", name,
@@ -58,8 +60,8 @@ def main() -> int:
         "--workpath", str(work),
         "--specpath", str(work),
         "--paths", str(REPO / "src"),
-        "--add-data", f"{version_file(work)}{os.pathsep}rc_shepherd",
-        "--add-data", f"{package / 'config.example.toml'}{os.pathsep}rc_shepherd",
+        "--add-data", f"{version_file(work)}{os.pathsep}rouseabout",
+        "--add-data", f"{package / 'config.example.toml'}{os.pathsep}rouseabout",
     ])
     artifact = dist / name
     if not artifact.is_file():

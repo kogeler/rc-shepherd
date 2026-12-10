@@ -1,8 +1,10 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 name: Release
 
 # Merging a raised .version into main publishes the GitHub release vX.Y.Z with the
 # standalone executables, after the whole CI passes on that commit. Nothing else is
-# published: rc-shepherd is not on PyPI.
+# published: rouseabout is not on PyPI.
 on:
   push:
     branches: [main]
@@ -30,7 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXPECTED_REPOSITORY: kogeler/rc-shepherd
+          EXPECTED_REPOSITORY: kogeler/rouseabout
         run: |
           [ "$GH_REPO" = "$EXPECTED_REPOSITORY" ] || { echo "unexpected repository $GH_REPO"; exit 1; }
           version="$(python3 -I scripts/release_meta.py notes --output "$RUNNER_TEMP/notes.md")"
@@ -91,7 +93,7 @@ jobs:
           version="$(python3 -I scripts/release_meta.py notes --output "$RUNNER_TEMP/notes.md")"
           tag="v$version"
           cd dist
-          assets=(rc-shepherd-linux-amd64 rc-shepherd-linux-arm64)
+          assets=(rouseabout-linux-amd64 rouseabout-linux-arm64)
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt

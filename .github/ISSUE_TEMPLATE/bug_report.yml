@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 name: Bug report
 description: Something does not work as documented.
 labels: [bug]
@@ -21,17 +23,17 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `rc-shepherd doctor` and `rc-shepherd status`
+      label: Output of `rouseabout doctor` and `rouseabout status`
       render: text
   - type: textarea
     id: logs
     attributes:
-      label: Relevant lines from `rc-shepherd service logs`
+      label: Relevant lines from `rouseabout service logs`
       render: text
   - type: input
     id: versions
     attributes:
       label: Versions
-      placeholder: "rc-shepherd 0.6.0, Claude Code 2.1.334, Ubuntu 24.04"
+      placeholder: "rouseabout 0.6.0, Claude Code 2.1.334, Ubuntu 24.04"
     validations:
       required: true

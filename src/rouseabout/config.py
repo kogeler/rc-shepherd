@@ -1,4 +1,6 @@
-"""Configuration: schema, validation, defaults and per-project merging."""
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+"""Configuration: schema, validation, defaults and paths."""
 
 from __future__ import annotations
 
@@ -7,12 +9,12 @@ import os
 import re
 import stat
 import tomllib
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from rc_shepherd.units import parse_duration, parse_size
+from rouseabout.units import parse_duration, parse_size
 
 PERMISSION_MODES = ("default", "acceptEdits", "auto", "dontAsk", "plan", "bypassPermissions")
 # The only flags extra_args may hold without allow_bypass = true (from `claude remote-control --help`): none of
@@ -22,12 +24,17 @@ SAFE_EXTRA_FLAGS = ("--verbose", "-v", "--debug", "-d", "--debug-file", "--remot
                     "--create-session-in-dir", "--no-create-session-in-dir")
 SPAWN_MODES = ("same-dir", "worktree")
 CHROME_MODES = ("", "on", "off")
-DISCOVERY_MODES = ("auto", "list")
 LOG_FORMATS = ("text", "json")
 UPDATE_MODES = ("idle", "off")
 TEMPLATE_FIELDS = {"name": "demo", "parent": "projects", "host": "localhost"}
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 HIDDEN = "<hidden>"  # what JSON output and the state file show instead of env values
+# Variables that [defaults].env may not set: rouseabout's own marks and the hub's MCP access
+# (ROUSEABOUT_*), and systemd's notification socket, which the supervisor alone may use.
+RESERVED_ENV_PREFIX = "ROUSEABOUT_"
+RESERVED_ENV = ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+# Where Claude Code keeps its configuration when it is not ~/.claude.json and ~/.claude/.
+CONFIG_DIR_VAR = "CLAUDE_CONFIG_DIR"
 
 
 class ConfigError(ValueError):
@@ -51,6 +58,7 @@ class ServerOptions:
     extra_args: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
     allow_bypass: bool = False
+    create_session: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         data = {f.name: getattr(self, f.name) for f in fields(self)}
@@ -61,20 +69,17 @@ class ServerOptions:
 
 
 @dataclass
-class ProjectEntry:
-    path: Path
-    enabled: bool = True
-    overrides: dict[str, Any] = field(default_factory=dict)
+class HubOptions:
+    port: int = 0  # MCP port on 127.0.0.1 (0 = any free port)
+    name: str = "hub"  # the master's environment name in the Claude apps
 
 
 @dataclass
 class Discovery:
-    mode: str = "auto"
     roots: list[Path] = field(default_factory=list)
     depth: int = 0  # 0 = any depth
-    require_trust: bool = True
-    require_history: bool = True
-    active_within: float | None = None
+    min_depth: int = 0  # shallowest level below a root that counts (0 = the root itself)
+    project_marker: str = ""  # only folders holding this entry count ("" = any folder)
     allow: list[str] = field(default_factory=list)
     deny: list[str] = field(default_factory=list)
     interval: float = 60.0
@@ -94,6 +99,7 @@ class SupervisorOptions:
     log_format: str = "text"
     restart_on_update: str = "idle"
     idle_after: float = 1800.0
+    idle_stop: float | None = 14400.0  # close a started project idle this long (None = never)
 
 
 @dataclass
@@ -103,6 +109,28 @@ class Paths:
     claude_json: Path
     transcripts_root: Path
     state_file: Path
+    data_dir: Path  # owned by rouseabout: the hub folder and the master's Claude configuration
+
+    @property
+    def hub_dir(self) -> Path:
+        """The master's working folder, read-only, rewritten at every start."""
+        return self.data_dir / "hub"
+
+    @property
+    def hub_config_dir(self) -> Path:
+        """The master's own CLAUDE_CONFIG_DIR: its login, its trust of the hub folder, nothing of the user's."""
+        return self.data_dir / "claude"
+
+    @property
+    def setup_dir(self) -> Path:
+        """An empty folder of rouseabout's own, where `login` has the person enable Remote Control
+        in their own Claude configuration (whatever projects they have)."""
+        return self.data_dir / "setup"
+
+    @property
+    def hub_settings(self) -> Path:
+        """The master's settings file (--settings), in the state folder, outside the hub folder."""
+        return self.state_file.parent / "hub-settings.json"
 
 
 @dataclass
@@ -110,18 +138,22 @@ class Config:
     paths: Paths
     discovery: Discovery
     defaults: ServerOptions
-    projects: list[ProjectEntry]
     supervisor: SupervisorOptions
+    hub: HubOptions = field(default_factory=HubOptions)
 
-    def entry_for(self, path: Path) -> ProjectEntry | None:
-        for entry in self.projects:
-            if entry.path == path:
-                return entry
-        return None
+    def hub_options(self) -> ServerOptions:
+        """Fixed by rouseabout (hub sessions may only use the supervisor's MCP tools), but for `capacity`
+        and `create_session`, which change no right and follow [defaults]."""
+        return ServerOptions(permission_mode="dontAsk", spawn="same-dir", capacity=self.defaults.capacity,
+                             settings=str(self.paths.hub_settings), chrome="off", name_template=self.hub.name,
+                             create_session=self.defaults.create_session)
 
-    def options_for(self, path: Path) -> ServerOptions:
-        entry = self.entry_for(path)
-        return replace(self.defaults, **entry.overrides) if entry else self.defaults
+    def person_env(self, env: dict[str, str]) -> dict[str, str]:
+        """The environment of the person's own Claude Code (trust, login, projects' servers): the
+        configuration that discovery reads, whatever CLAUDE_CONFIG_DIR the calling shell has."""
+        own = {k: v for k, v in env.items() if k != CONFIG_DIR_VAR}
+        own.update((k, v) for k, v in self.defaults.env if k == CONFIG_DIR_VAR)
+        return own
 
     def as_dict(self) -> dict[str, Any]:
         d = self.discovery
@@ -129,32 +161,35 @@ class Config:
         return {
             "config_file": str(self.paths.config_file),
             "discovery": {
-                "mode": d.mode, "roots": [str(r) for r in d.roots], "depth": d.depth,
-                "require_trust": d.require_trust, "require_history": d.require_history,
-                "active_within": d.active_within, "allow": d.allow, "deny": d.deny,
+                "roots": [str(r) for r in d.roots], "depth": d.depth, "min_depth": d.min_depth,
+                "project_marker": d.project_marker, "allow": d.allow, "deny": d.deny,
                 "interval": d.interval, "max_servers": d.max_servers,
             },
             "defaults": self.defaults.as_dict(),
-            "projects": [
-                {"path": str(e.path), "enabled": e.enabled, **self.options_for(e.path).as_dict()}
-                for e in self.projects
-            ],
             "supervisor": {f.name: getattr(s, f.name) for f in fields(s)},
+            "hub": {"port": self.hub.port, "name": self.hub.name, "folder": str(self.paths.hub_dir),
+                    "claude_config_dir": str(self.paths.hub_config_dir)},
         }
 
 
 # -- paths -------------------------------------------------------------------
 def default_config_path(env: dict[str, str]) -> Path:
     base = env.get("XDG_CONFIG_HOME") or str(Path(env["HOME"]) / ".config")
-    return Path(base) / "rc-shepherd" / "config.toml"
+    return Path(base) / "rouseabout" / "config.toml"
+
+
+def default_data_dir(env: dict[str, str]) -> Path:
+    """The hub's folder, its own Claude configuration and login: kept across reboots and reinstalls."""
+    base = env.get("XDG_STATE_HOME") or str(Path(env["HOME"]) / ".local" / "state")
+    return Path(base) / "rouseabout"
 
 
 def default_state_file(env: dict[str, str]) -> Path:
     runtime = env.get("XDG_RUNTIME_DIR")
     if runtime:
-        return Path(runtime) / "rc-shepherd" / "state.json"
+        return Path(runtime) / "rouseabout" / "state.json"
     # One level only under /tmp: a parent folder owned by someone else could swap ours.
-    return Path(f"/tmp/rc-shepherd-{os.getuid()}") / "state.json"
+    return Path(f"/tmp/rouseabout-{os.getuid()}") / "state.json"
 
 
 def private_dir(folder: Path, create: bool = False) -> bool:
@@ -186,7 +221,12 @@ def expand(value: str, home: Path) -> Path:
 
 
 def example_config() -> str:
-    return resources.files("rc_shepherd").joinpath("config.example.toml").read_text(encoding="utf-8")
+    """The example configuration, as `config init` writes it: the person's file, without the source's license header."""
+    text = resources.files("rouseabout").joinpath("config.example.toml").read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    while lines and (lines[0].startswith("# Copyright (c)") or lines[0].startswith("# SPDX-License-Identifier")):
+        lines.pop(0)
+    return "".join(lines)
 
 
 # -- validation helpers ------------------------------------------------------
@@ -250,22 +290,58 @@ def _str_list(v):
     return list(v)
 
 
-def _env_table(v):
-    if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
-        raise TypeError("must be a table of string values")
-    bad = [k for k in v if not ENV_NAME.match(k)]
-    if bad:
-        raise ValueError(f"invalid variable name(s): {', '.join(bad)}")
-    return tuple(sorted(v.items()))
+def _env_table(home: Path):
+    def check(v):
+        if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
+            raise TypeError("must be a table of string values")
+        bad = [k for k in v if not ENV_NAME.match(k)]
+        if bad:
+            raise ValueError(f"invalid variable name(s): {', '.join(bad)}")
+        reserved = [k for k in v if k.startswith(RESERVED_ENV_PREFIX) or k in RESERVED_ENV]
+        if reserved:
+            raise ValueError(f"reserved for rouseabout and systemd: {', '.join(sorted(reserved))}")
+        if CONFIG_DIR_VAR in v:  # discovery and idle checks must read the configuration the servers use
+            v = {**v, CONFIG_DIR_VAR: str(_abs_path(v[CONFIG_DIR_VAR], home))}
+        return tuple(sorted(v.items()))
+    return check
+
+
+def _abs_path(v: str, home: Path) -> Path:
+    try:
+        return expand(v, home)
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from None
+
+
+def _settings(home: Path):
+    def check(v):
+        _str(v)  # relative, it would name a file in each project, and the supervisor could not watch it
+        return str(_abs_path(v, home)) if v else ""
+    return check
+
+
+def _claude_bin(v):
+    _str(v)
+    if not v or ("/" in v and not v.startswith(("/", "~/"))):
+        raise ValueError("must be a command name (claude) or an absolute path (/... or ~/...): a relative "
+                         "path would depend on the folder it is run from")
+    return v
 
 
 def _template(v):
     _str(v)
     try:
         v.format(**TEMPLATE_FIELDS)
-    except (KeyError, IndexError, ValueError) as exc:
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
         raise ValueError(f"invalid template (fields: {{name}}, {{parent}}, {{host}}): {exc}") from None
     return v
+
+
+def _size(v):
+    size = parse_size(v)
+    if size < 0:
+        raise ValueError("must not be negative")
+    return size
 
 
 def _min_duration(minimum):
@@ -277,18 +353,40 @@ def _min_duration(minimum):
     return check
 
 
-def _server_options(table: _Table) -> dict[str, Any]:
+def _port(v):
+    _int(0)(v)
+    if v > 65535:
+        raise ValueError("must be a port number (0-65535, 0 = any free port)")
+    return v
+
+
+def _hub_name(v):
+    _template(v)
+    if not v.format(**TEMPLATE_FIELDS).strip():
+        raise ValueError("must not be empty")
+    return v
+
+
+def _marker(v):
+    _str(v)
+    if "/" in v or v in (".", ".."):
+        raise ValueError("must be a single file or folder name")
+    return v
+
+
+def _server_options(table: _Table, home: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     specs = {
         "permission_mode": lambda v: v if v == "" else _choice(PERMISSION_MODES)(v),
         "spawn": _choice(SPAWN_MODES),
         "capacity": _int(1),
-        "settings": _str,
+        "settings": _settings(home),
         "chrome": _choice(CHROME_MODES),
         "name_template": _template,
         "extra_args": lambda v: tuple(_str_list(v)),
-        "env": _env_table,
+        "env": _env_table(home),
         "allow_bypass": _bool,
+        "create_session": _bool,
     }
     for key, check in specs.items():
         if key in table.data:
@@ -310,7 +408,9 @@ def _check_bypass(options: ServerOptions, where: str) -> None:
 
 
 # -- loading -----------------------------------------------------------------
-def load_config(path: Path | None, env: dict[str, str]) -> Config:
+def load_config(path: Path | None, env: dict[str, str], required: bool = False) -> Config:
+    """The configuration in `path` (default: the usual place). A missing file means the defaults,
+    unless `required` (a file named on the command line)."""
     home = Path(env["HOME"])
     config_file = path or default_config_path(env)
     paths = Paths(
@@ -319,13 +419,16 @@ def load_config(path: Path | None, env: dict[str, str]) -> Config:
         claude_json=home / ".claude.json",
         transcripts_root=home / ".claude" / "projects",
         state_file=default_state_file(env),
+        data_dir=default_data_dir(env),
     )
     data: dict[str, Any] = {}
-    if config_file.exists():
-        try:
-            data = tomllib.loads(config_file.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            raise ConfigError(f"{config_file}: {exc}") from None
+    try:
+        data = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if required:
+            raise ConfigError(f"{config_file} not found") from None
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{config_file}: {exc}") from None
     return parse_config(data, paths)
 
 
@@ -335,23 +438,27 @@ def parse_config(data: dict[str, Any], paths: Paths) -> Config:
 
     d = _Table(root.get("discovery", lambda v: v, {}), "discovery")
     discovery = Discovery(
-        mode=d.get("mode", _choice(DISCOVERY_MODES), "auto"),
         roots=[expand(r, home) for r in d.get("roots", _str_list, ["~"])],
         depth=d.get("depth", _int(0), 0),
-        require_trust=d.get("require_trust", _bool, True),
-        require_history=d.get("require_history", _bool, True),
-        active_within=d.get("active_within", lambda v: None if v == "" else _min_duration(1)(v), None),
+        min_depth=d.get("min_depth", _int(0), 0),
+        project_marker=d.get("project_marker", _marker, ""),
         allow=d.get("allow", _str_list, []),
         deny=d.get("deny", _str_list, []),
         interval=d.get("interval", _min_duration(5), 60.0),
         max_servers=d.get("max_servers", _int(0), 0),
     )
     d.done()
+    if discovery.depth and discovery.min_depth > discovery.depth:
+        raise ConfigError("discovery.min_depth must not exceed discovery.depth")
 
     t = _Table(root.get("defaults", lambda v: v, {}), "defaults")
-    defaults = ServerOptions(**_server_options(t))
+    defaults = ServerOptions(**_server_options(t, home))
     t.done()
     _check_bypass(defaults, "defaults")
+    claude_dir = dict(defaults.env).get(CONFIG_DIR_VAR)
+    if claude_dir:  # the configuration the projects' servers use: trust, transcripts, Remote Control
+        paths.claude_json = Path(claude_dir) / ".claude.json"
+        paths.transcripts_root = Path(claude_dir) / "projects"
 
     s = _Table(root.get("supervisor", lambda v: v, {}), "supervisor")
     backoff = _Table(s.get("restart_backoff", lambda v: v, {}), "supervisor.restart_backoff")
@@ -360,42 +467,25 @@ def parse_config(data: dict[str, Any], paths: Paths) -> Config:
         backoff_max=backoff.get("max", _min_duration(1), 300.0),
         healthy_after=backoff.get("healthy_after", _min_duration(1), 600.0),
         stop_timeout=s.get("stop_timeout", _min_duration(1), 10.0),
-        min_free_memory=s.get("min_free_memory", parse_size, 0),
+        min_free_memory=s.get("min_free_memory", _size, 0),
         on_failure=s.get("on_failure", _str, ""),
         on_failure_after=s.get("on_failure_after", _int(1), 3),
-        claude_bin=s.get("claude_bin", _str, "claude"),
+        claude_bin=s.get("claude_bin", _claude_bin, "claude"),
         log_format=s.get("log_format", _choice(LOG_FORMATS), "text"),
         restart_on_update=s.get("restart_on_update", _choice(UPDATE_MODES), "idle"),
         idle_after=s.get("idle_after", _min_duration(60), 1800.0),
+        idle_stop=s.get("idle_stop", lambda v: None if v == "" else _min_duration(60)(v), 14400.0),
     )
     backoff.done()
     s.done()
     if supervisor.backoff_max < supervisor.backoff_base:
         raise ConfigError("supervisor.restart_backoff: max must be >= base")
 
-    projects: list[ProjectEntry] = []
-    raw_projects = root.get("project", lambda v: v, [])
-    if not isinstance(raw_projects, list):
-        raise ConfigError("project must be an array of tables ([[project]])")
-    for index, raw in enumerate(raw_projects):
-        p = _Table(raw, f"project[{index}]")
-        raw_path = p.get("path", _str)
-        if raw_path is None:
-            raise ConfigError(f"project[{index}]: path is required")
-        entry = ProjectEntry(
-            path=expand(raw_path, home),
-            enabled=p.get("enabled", _bool, True),
-            overrides=_server_options(p),
-        )
-        p.done()
-        if any(e.path == entry.path for e in projects):
-            raise ConfigError(f"project[{index}]: {entry.path} is declared twice")
-        projects.append(entry)
-        _check_bypass(replace(defaults, **entry.overrides), f"project[{index}]")
+    h = _Table(root.get("hub", lambda v: v, {}), "hub")
+    hub = HubOptions(port=h.get("port", _port, 0), name=h.get("name", _hub_name, "hub"))
+    h.done()
     root.done()
-    if discovery.mode == "list" and not projects:
-        raise ConfigError("discovery.mode = \"list\" needs at least one [[project]]")
-    return Config(paths, discovery, defaults, projects, supervisor)
+    return Config(paths, discovery, defaults, supervisor, hub)
 
 
 def dumps_json(cfg: Config) -> str:

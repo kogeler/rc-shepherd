@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 # GitHub-hosted runner images newer than actionlint's built-in list.
 self-hosted-runner:
   labels:

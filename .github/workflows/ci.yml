@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 name: CI
 
 on:
@@ -72,7 +74,7 @@ jobs:
       # Every install.sh run happens under kcov; a second pass runs the same tests under dash.
       - run: mkdir -p coverage && python -m pytest tests/test_install_script.py
         env:
-          RC_SHEPHERD_INTEGRATION: "1"
+          ROUSEABOUT_INTEGRATION: "1"
           INSTALL_SH_RUNNER: >-
             kcov --include-path=${{ github.workspace }}/install.sh ${{ github.workspace }}/coverage/install-sh
       - name: install.sh line coverage must stay at 100%
@@ -86,7 +88,7 @@ jobs:
           sys.exit(1 if missed or not classes else 0)
       - run: python -m pytest tests/test_install_script.py
         env:
-          RC_SHEPHERD_INTEGRATION: "1"
+          ROUSEABOUT_INTEGRATION: "1"
 
   security:
     name: Secrets and vulnerable packages
@@ -286,12 +288,12 @@ jobs:
       - name: Build
         env:
           # Empty unless this pull request publishes a candidate.
-          RC_SHEPHERD_BUILD_VERSION: ${{ needs.version.outputs.candidate }}
+          ROUSEABOUT_BUILD_VERSION: ${{ needs.version.outputs.candidate }}
         run: |
           python -m venv "$RUNNER_TEMP/build"
           "$RUNNER_TEMP/build/bin/pip" install --require-hashes --only-binary :all: -r requirements/standalone.txt
           "$RUNNER_TEMP/build/bin/python" -I scripts/build_standalone.py
-          test -x "dist/rc-shepherd-linux-${{ matrix.arch }}"
+          test -x "dist/rouseabout-linux-${{ matrix.arch }}"
       - name: Start this user's systemd manager
         run: |
           sudo loginctl enable-linger "$(id -un)"
@@ -302,12 +304,12 @@ jobs:
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export XDG_RUNTIME_DIR
-          python -I scripts/smoke_standalone.py "dist/rc-shepherd-linux-${{ matrix.arch }}" \
+          python -I scripts/smoke_standalone.py "dist/rouseabout-linux-${{ matrix.arch }}" \
             --version "${VERSION:-$(cat .version)}" --systemd --service
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: standalone-linux-${{ matrix.arch }}
-          path: dist/rc-shepherd-linux-${{ matrix.arch }}
+          path: dist/rouseabout-linux-${{ matrix.arch }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -338,7 +340,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
-          assets=(rc-shepherd-linux-amd64 rc-shepherd-linux-arm64)
+          assets=(rouseabout-linux-amd64 rouseabout-linux-arm64)
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           gh release list --limit 1000 --json tagName --jq '.[].tagName' \
             | { grep -E "^v[0-9]+\.[0-9]+\.[0-9]+-pr${PR_NUMBER}\.g[0-9a-f]{7}$" || true; } \

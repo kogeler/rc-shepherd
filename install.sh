@@ -1,7 +1,9 @@
 #!/bin/sh
-# rc-shepherd installer for Linux (systemd user service).
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+# rouseabout installer for Linux (systemd user service).
 #
-#   git clone https://github.com/kogeler/rc-shepherd && sh rc-shepherd/install.sh
+#   git clone https://github.com/kogeler/rouseabout && sh rouseabout/install.sh
 #   sh install.sh [--yes] [--no-service] [--source SPEC]
 #   sh install.sh --uninstall [--purge] [--yes]
 #
@@ -13,21 +15,21 @@
 set -eu
 
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-APP_DIR="$DATA_DIR/rc-shepherd"
+APP_DIR="$DATA_DIR/rouseabout"
 VENV="$APP_DIR/venv"
-BIN_DIR="${RC_SHEPHERD_BIN_DIR:-$HOME/.local/bin}"
-COMPLETION_FILE="$DATA_DIR/bash-completion/completions/rc-shepherd"
-UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rc-shepherd.service"
-UNIT_NAME="rc-shepherd.service"
+BIN_DIR="${ROUSEABOUT_BIN_DIR:-$HOME/.local/bin}"
+COMPLETION_FILE="$DATA_DIR/bash-completion/completions/rouseabout"
+UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rouseabout.service"
+UNIT_NAME="rouseabout.service"
 # Test hooks: where answers are read and how "am I inside the service" is detected.
-TTY="${RC_SHEPHERD_TTY:-/dev/tty}"
-CGROUP_FILE="${RC_SHEPHERD_CGROUP:-/proc/self/cgroup}"
+TTY="${ROUSEABOUT_TTY:-/dev/tty}"
+CGROUP_FILE="${ROUSEABOUT_CGROUP:-/proc/self/cgroup}"
 
 ASSUME_YES=0
 SERVICE=1
 UNINSTALL=0
 PURGE=0
-SOURCE="${RC_SHEPHERD_SOURCE:-}"
+SOURCE="${ROUSEABOUT_SOURCE:-}"
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -42,11 +44,12 @@ Usage: install.sh [options]
   --source SPEC     pip requirement to install instead of this checkout, e.g.
                     another checkout, a wheel or git+file:///path/to/repo@TAG
   --uninstall       remove the service, the command and its virtual environment
-  --purge           with --uninstall: also remove the configuration and state
+  --purge           with --uninstall: also remove the configuration, the state
+                    and the hub's folder and login
   -h, --help        show this help
 
-Environment: RC_SHEPHERD_SOURCE, RC_SHEPHERD_PYTHON, RC_SHEPHERD_BIN_DIR,
-XDG_DATA_HOME, XDG_CONFIG_HOME.
+Environment: ROUSEABOUT_SOURCE, ROUSEABOUT_PYTHON, ROUSEABOUT_BIN_DIR,
+XDG_DATA_HOME, XDG_CONFIG_HOME, XDG_STATE_HOME.
 EOF
 }
 
@@ -88,26 +91,38 @@ main() {
         grep -q "/$UNIT_NAME" "$CGROUP_FILE" 2>/dev/null
     }
 
-    [ "$(uname -s)" = Linux ] || die "rc-shepherd supports Linux only (systemd user services and /proc)"
+    [ "$(uname -s)" = Linux ] || die "rouseabout supports Linux only (systemd user services and /proc)"
     [ -n "${HOME:-}" ] || die "HOME is not set"
 
     # -- uninstall ----------------------------------------------------------------
     if [ "$UNINSTALL" = 1 ]; then
-        if [ -f "$UNIT_FILE" ] && [ -x "$VENV/bin/rc-shepherd" ]; then
+        if [ -f "$UNIT_FILE" ] && ! grep -q "$VENV/bin/python" "$UNIT_FILE"; then
+            # Its configuration, state and hub login are that installation's too: all are kept.
+            warn "$UNIT_FILE belongs to another installation: remove it with \`rouseabout service uninstall\`"
+        elif [ -x "$VENV/bin/rouseabout" ]; then
             if [ "$PURGE" = 1 ]; then
-                ask "Remove the service, the configuration and the state?" n || die "cancelled"
-                "$VENV/bin/rc-shepherd" service uninstall --purge --yes
-            else
-                "$VENV/bin/rc-shepherd" service uninstall
+                ask "Remove the service, the configuration, the state and the hub's login?" n || die "cancelled"
+                # It refuses while a supervisor still runs: nothing is removed then.
+                "$VENV/bin/rouseabout" service uninstall --purge --yes || die "nothing removed"
+            elif [ -f "$UNIT_FILE" ]; then
+                "$VENV/bin/rouseabout" service uninstall
             fi
-        elif [ -f "$UNIT_FILE" ]; then
-            warn "$UNIT_FILE belongs to another installation: remove it with \`rc-shepherd service uninstall\`"
         elif [ "$PURGE" = 1 ]; then
-            ask "Remove the configuration?" n || die "cancelled"
-            rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/rc-shepherd"
+            ask "Remove the configuration, the state and the hub's login?" n || die "cancelled"
+            rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/rouseabout"
+            if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+                rm -rf "$XDG_RUNTIME_DIR/rouseabout"
+            else
+                rm -rf "/tmp/rouseabout-$(id -u)"
+            fi
+            hub_state="${XDG_STATE_HOME:-$HOME/.local/state}/rouseabout"
+            if [ -d "$hub_state" ]; then
+                chmod -R u+w "$hub_state"  # the hub's folder is read-only
+                rm -rf "$hub_state"
+            fi
         fi
-        link="$BIN_DIR/rc-shepherd"
-        if [ -L "$link" ] && [ "$(readlink "$link")" = "$VENV/bin/rc-shepherd" ]; then
+        link="$BIN_DIR/rouseabout"
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$VENV/bin/rouseabout" ]; then
             rm -f "$link"
             say "removed $link"
         fi
@@ -115,11 +130,14 @@ main() {
             rm -f "$COMPLETION_FILE"
             say "removed $COMPLETION_FILE"
         fi
-        if [ -d "$APP_DIR" ]; then
-            rm -rf "$APP_DIR"
-            say "removed $APP_DIR"
+        # Only what this script installed: with XDG_DATA_HOME = XDG_STATE_HOME, the folder also
+        # holds the hub's data.
+        if [ -d "$VENV" ]; then
+            rm -rf "$VENV"
+            say "removed $VENV"
         fi
-        say "rc-shepherd uninstalled"
+        rmdir "$APP_DIR" 2>/dev/null || true
+        say "rouseabout uninstalled"
         exit 0
     fi
 
@@ -128,7 +146,7 @@ main() {
         "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null
     }
 
-    PYTHON="${RC_SHEPHERD_PYTHON:-}"
+    PYTHON="${ROUSEABOUT_PYTHON:-}"
     if [ -n "$PYTHON" ]; then
         python_ok "$PYTHON" || die "$PYTHON is not Python 3.11 or newer"
     else
@@ -138,13 +156,13 @@ main() {
                 break
             fi
         done
-        [ -n "$PYTHON" ] || die "Python 3.11 or newer is required (set RC_SHEPHERD_PYTHON to use another one)"
+        [ -n "$PYTHON" ] || die "Python 3.11 or newer is required (set ROUSEABOUT_PYTHON to use another one)"
     fi
 
     # The checkout this script belongs to: its pinned build requirements are used for any source.
     here=$(dirname -- "$0")
-    if [ ! -f "$0" ] || [ ! -f "$here/requirements/build.txt" ] || ! grep -qs '^name = "rc-shepherd"' "$here/pyproject.toml"; then
-        die "run install.sh from a checkout of rc-shepherd (git clone, then sh rc-shepherd/install.sh)"
+    if [ ! -f "$0" ] || [ ! -f "$here/requirements/build.txt" ] || ! grep -qs '^name = "rouseabout"' "$here/pyproject.toml"; then
+        die "run install.sh from a checkout of rouseabout (git clone, then sh rouseabout/install.sh)"
     fi
     here=$(CDPATH='' cd -- "$here" && pwd)
     BUILD_REQUIREMENTS="$here/requirements/build.txt"
@@ -156,7 +174,7 @@ main() {
     command -v claude >/dev/null 2>&1 || warn "claude not found in PATH: install Claude Code and log in first"
 
     # -- install ------------------------------------------------------------------
-    say "installing rc-shepherd from $SOURCE"
+    say "installing rouseabout from $SOURCE"
     mkdir -p "$APP_DIR"
     if [ ! -x "$VENV/bin/python" ] || ! python_ok "$VENV/bin/python"; then
         rm -rf "$VENV"
@@ -177,13 +195,13 @@ main() {
         uv pip install --quiet --python "$VENV/bin/python" --require-hashes --only-binary :all: -r "$BUILD_REQUIREMENTS"
         uv pip install --quiet --python "$VENV/bin/python" --no-build-isolation --no-deps --reinstall "$SOURCE"
     fi
-    version=$("$VENV/bin/rc-shepherd" --version)
+    version=$("$VENV/bin/rouseabout" --version)
 
     mkdir -p "$BIN_DIR"
-    ln -sf "$VENV/bin/rc-shepherd" "$BIN_DIR/rc-shepherd"
+    ln -sf "$VENV/bin/rouseabout" "$BIN_DIR/rouseabout"
     mkdir -p "$(dirname -- "$COMPLETION_FILE")"
-    "$VENV/bin/rc-shepherd" completion bash >"$COMPLETION_FILE"
-    say "installed $version: $BIN_DIR/rc-shepherd (bash completion: $COMPLETION_FILE)"
+    "$VENV/bin/rouseabout" completion bash >"$COMPLETION_FILE"
+    say "installed $version: $BIN_DIR/rouseabout (bash completion: $COMPLETION_FILE)"
     in_path=no
     case ":$PATH:" in
         *":$BIN_DIR:"*) in_path=yes ;;
@@ -194,7 +212,7 @@ main() {
     if [ "$SERVICE" = 1 ] && command -v systemctl >/dev/null 2>&1; then
         if [ -f "$UNIT_FILE" ]; then
             if ! grep -q "$VENV/bin/python" "$UNIT_FILE"; then
-                warn "the service runs another installation; switch it with: $BIN_DIR/rc-shepherd service install"
+                warn "the service runs another installation; switch it with: $BIN_DIR/rouseabout service install"
             elif ask "Restart the service on the new version? Work in progress in its sessions is interrupted." n; then
                 if inside_unit; then
                     say "restarting the service: this session is served by it and will disconnect, then reattach"
@@ -206,15 +224,15 @@ main() {
             else
                 say "service not restarted: run \`systemctl --user restart $UNIT_NAME\` when convenient"
             fi
-        elif ask "Install and start the rc-shepherd user service now?" y; then
-            "$VENV/bin/rc-shepherd" service install
+        elif ask "Install and start the rouseabout user service now?" y; then
+            "$VENV/bin/rouseabout" service install
         else
-            say "service not installed: run \`rc-shepherd service install\` when ready"
+            say "service not installed: run \`rouseabout service install\` when ready"
         fi
     fi
 
     say ""
-    "$VENV/bin/rc-shepherd" doctor || true
+    "$VENV/bin/rouseabout" doctor || true
 }
 
 main "$@"

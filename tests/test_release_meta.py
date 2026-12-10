@@ -1,3 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 import importlib.util
 from pathlib import Path
 
@@ -17,7 +19,7 @@ def root(tmp_path):
 
 
 def test_repository_metadata_is_consistent():
-    from rc_shepherd import __version__
+    from rouseabout import __version__
     assert meta.current() == __version__
     assert "\n- " in "\n" + meta.changelog_section(__version__)
 
@@ -32,6 +34,10 @@ def test_check(root):
         meta.check("1.4.0", False, "1.2.0", root)
     with pytest.raises(meta.MetaError, match="needs --latest-release"):
         meta.check("1.3.0", False, None, root)
+    # Raised above the base, but not above what is already published (a release made elsewhere).
+    with pytest.raises(meta.MetaError, match=r"it is 1\.3\.0, the comparison base is 1\.10\.0"):
+        meta.check("1.2.0", False, "1.10.0", root)
+    assert meta.check("1.2.0", False, "1.1.0", root) == "ok .version raised: 1.2.0 -> 1.3.0"
     (root / ".version").write_text("1.3.0-rc1\n")
     with pytest.raises(meta.MetaError, match="not a stable"):
         meta.check("1.2.0", False, "1.2.0", root)
@@ -57,7 +63,7 @@ def test_candidate(root):
 def test_main(tmp_path, capsys):
     out = tmp_path / "notes.md"
     assert meta.main(["notes", "--output", str(out)]) == 0
-    assert "Full changelog: https://github.com/kogeler/rc-shepherd/blob/v" in out.read_text()
+    assert "Full changelog: https://github.com/kogeler/rouseabout/blob/v" in out.read_text()
     assert meta.main(["check", "--base", "0.0.1", "--published"]) == 0
     assert meta.main(["candidate", "--base", "0.0.1", "--pr", "1", "--sha", "0" * 40]) == 0
     assert meta.main(["check", "--base", "999.0.0", "--published"]) == 1

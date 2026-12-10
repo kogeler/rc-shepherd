@@ -1,7 +1,10 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 """Human-friendly durations ("90s", "5m", "30d") and sizes ("512MiB", "1GiB")."""
 
 from __future__ import annotations
 
+import math
 import re
 
 _DURATION = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -14,13 +17,18 @@ def parse_duration(value: object) -> float:
     """Seconds for 90, "90s", "5m", "1.5h", "30d"... Raises ValueError."""
     if isinstance(value, bool):
         raise TypeError("expected a duration such as \"60s\", got a boolean")
+    seconds = None
     if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+        seconds = float(value)
+    elif isinstance(value, str):
         match = _NUMBER_UNIT.match(value)
         if match and match.group(2).lower() in _DURATION:
-            return float(match.group(1)) * _DURATION[match.group(2).lower()]
-    raise ValueError(f"invalid duration {value!r} (use e.g. \"60s\", \"5m\", \"30d\")")
+            seconds = float(match.group(1)) * _DURATION[match.group(2).lower()]
+    if seconds is None:
+        raise ValueError(f"invalid duration {value!r} (use e.g. \"60s\", \"5m\", \"30d\")")
+    if not math.isfinite(seconds):  # TOML has nan and inf: no deadline can be computed from them
+        raise ValueError(f"invalid duration {value!r}: must be a finite number")
+    return seconds
 
 
 def parse_size(value: object) -> int:

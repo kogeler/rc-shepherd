@@ -1,8 +1,10 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
 blank_issues_enabled: true
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/kogeler/rc-shepherd/security/advisories/new
+    url: https://github.com/kogeler/rouseabout/security/advisories/new
     about: Report it privately, not in a public issue.
   - name: Claude Code itself
     url: https://github.com/anthropics/claude-code/issues
-    about: Problems with `claude remote-control` itself (not with rc-shepherd) belong there.
+    about: Problems with `claude remote-control` itself (not with rouseabout) belong there.
