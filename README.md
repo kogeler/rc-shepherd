@@ -2,9 +2,11 @@
 
 <!-- mcp-name: io.github.kogeler/rouseabout -->
 
-**Start any of your Claude Code projects from your phone.**
+**One Claude Code that is always on, and starts all the others.**
 
-One always-on Remote Control environment, the **hub**, in the Claude app. Ask it to start a project, pick the new environment a few seconds later, and work. Idle projects close by themselves.
+The **hub** is a Claude Code that rouseabout keeps running on your Linux machine, always one tap away in the Claude app, on your phone or on the web. Tell it "start api": seconds later a Claude Code for that project is up, ready to pick in the same app. The hub tracks it, restarts it when you ask, and closes it once you stop using it.
+
+No SSH, no tmux, no third-party orchestrator: only Claude Code's own [Remote Control](https://code.claude.com/docs/en/remote-control) and the official Claude app. And the hub reaches only the folders you trusted, with nothing but five tools: no shell, no files, no web.
 
 [![CI](https://github.com/kogeler/rouseabout/actions/workflows/ci.yml/badge.svg)](https://github.com/kogeler/rouseabout/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -12,31 +14,39 @@ One always-on Remote Control environment, the **hub**, in the Claude app. Ask it
 ![Dependencies: Python standard library only](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/kogeler/rouseabout/blob/main/LICENSE)
 
-![rouseabout demo: install, login, service install, list, open, status](https://raw.githubusercontent.com/kogeler/rouseabout/main/doc/assets/demo.svg)
+![rouseabout demo: the one-command install, trust, list, open, status](https://raw.githubusercontent.com/kogeler/rouseabout/main/doc/assets/demo.svg)
 
 ## Why
 
-[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) serves one folder per process, and the Claude app can only pick among the ones already running. Keeping a server alive for every project costs memory; starting one means SSH and tmux. rouseabout keeps just the hub running and starts the rest when you ask.
+Remote Control serves one folder per process, and the Claude app can only pick among the ones already running. Keep one alive for every project and you pay in memory; start one when you need it and you are back to SSH and tmux. rouseabout keeps only the hub running and starts the rest on demand.
 
-- 📱 **Any project, from the app.** Every trusted folder under your project roots, by name: `api`, or `work/api`.
-- 🔒 **A hub that can do nothing else.** No shell, no files, no web: five tools to list, start, track, restart and stop projects.
-- 🪶 **Cheap when idle.** Started projects close after 4 idle hours; nothing to declare per project.
+- 💬 **Claude Code runs Claude Code.** Ask in plain words; the hub starts, lists, restarts and stops the others through Claude Code's own Remote Control. Nothing to install on your phone but the Claude app.
+- 📱 **Any trusted project, on demand.** Every folder you trusted under your project roots, by name: `api`, or `work/api`.
+- 🔒 **A hub that can do nothing else.** Only the folders you trusted, and no shell, no files, no web: five tools to list, start, track, restart and stop projects.
+- 🪶 **Cheap when idle.** Unused projects close by themselves after 4 idle hours; nothing to declare per project.
 - 🛡️ **Nothing escapes it.** Crashes restart with backoff, a watchdog restarts a hung supervisor, every process a server starts is tracked.
 - 🔄 **Update-aware.** Servers move to a new Claude Code once their sessions are idle.
 - 📦 **One small service.** A systemd user unit, the Python standard library only, or a single standalone executable.
 
-## Quick start
+## Install in one command
 
-Needs Linux with systemd and [Claude Code](https://code.claude.com/docs/en/setup) on a plan with Remote Control; Python 3.11+, or the [standalone executable](https://github.com/kogeler/rouseabout/blob/main/doc/installation.md#the-standalone-executable).
+Needs Linux with systemd, and [Claude Code](https://code.claude.com/docs/en/setup) on a plan with Remote Control. In a terminal:
 
 ```bash
-uv tool install rouseabout       # or: pipx install rouseabout, or a clone's install.sh
-rouseabout login                 # once: the hub's own Claude login
-rouseabout trust ~/projects/api  # once per project: accept Claude Code's trust prompt
-rouseabout service install       # start it, now and at every boot
+curl -fsSL https://raw.githubusercontent.com/kogeler/rouseabout/main/install.py | python3 -
 ```
 
-Then open the Claude app, pick **hub**, and say "start api".
+It installs the latest release's executable, checked against the release's checksums, logs the hub in to Claude right there in your terminal, and starts the service. Run it again to upgrade: it only does what is missing. `--version X.Y.Z` pins a release, `--uninstall` removes it all ([Installation](https://github.com/kogeler/rouseabout/blob/main/doc/installation.md)).
+
+Then trust each project once, and talk to the hub:
+
+```bash
+rouseabout trust ~/projects/api  # accept Claude Code's trust prompt, then /exit
+```
+
+Open the Claude app, pick **hub**, and say "start api".
+
+From PyPI instead: `uv tool install rouseabout` (or `pipx install rouseabout`), then `rouseabout login` and `rouseabout service install`.
 
 The same tools are there for MCP clients on the machine (Claude Code in a terminal, other agents): `rouseabout mcp` serves them over stdio, through the running service. See [The hub](https://github.com/kogeler/rouseabout/blob/main/doc/hub.md).
 
@@ -44,7 +54,7 @@ The same tools are there for MCP clients on the machine (Claude Code in a termin
 
 | | |
 | --- | --- |
-| [Installation](https://github.com/kogeler/rouseabout/blob/main/doc/installation.md) | PyPI, `install.sh`, the standalone executable, the service, uninstalling |
+| [Installation](https://github.com/kogeler/rouseabout/blob/main/doc/installation.md) | The one-command installer, PyPI, the standalone executable, the service, uninstalling |
 | [Getting started](https://github.com/kogeler/rouseabout/blob/main/doc/getting-started.md) | Logging in, trusting projects, choosing roots, the first session from the phone |
 | [The hub](https://github.com/kogeler/rouseabout/blob/main/doc/hub.md) | What the hub can do, how it is locked down, `rouseabout mcp` |
 | [Configuration](https://github.com/kogeler/rouseabout/blob/main/doc/configuration.md) | Every key of `config.toml` |

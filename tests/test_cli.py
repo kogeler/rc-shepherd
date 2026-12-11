@@ -1038,7 +1038,10 @@ def test_login(env, kills, tmp_path, projects, claude):
 
     def run(argv, **kwargs):
         import subprocess
-        assert kwargs["env"]["CLAUDE_CONFIG_DIR"] == str(config_dir) and kwargs["env"]["HOME"] == env["HOME"]
+        assert kwargs["env"]["HOME"] == env["HOME"]
+        if "CLAUDE_CONFIG_DIR" not in kwargs["env"]:  # your own configuration: logged in
+            return subprocess.CompletedProcess(argv, 0, '{"loggedIn": true}', "")
+        assert kwargs["env"]["CLAUDE_CONFIG_DIR"] == str(config_dir)
         if argv[1:3] == ["auth", "login"]:
             run.logins.append(argv[3:])
             status["loggedIn"] = True
@@ -1055,9 +1058,11 @@ def test_login(env, kills, tmp_path, projects, claude):
 
     code, text = login(env, run, True, "--sso", enable=enable)
     assert code == 0 and run.logins == [["--sso"]]
-    assert text.splitlines()[-6:] == ["the hub is logged in", "enabling Remote Control for the hub (Claude Code "
+    assert text.splitlines()[-9:] == ["the hub is logged in", "enabling Remote Control for the hub (Claude Code "
                                       "asks once)", "Remote Control is enabled for the hub", "",
-                                      "Step 2/2: Remote Control in your own Claude configuration",
+                                      "Step 2/3: your own Claude login (your projects' servers use it)",
+                                      "  already logged in", "",
+                                      "Step 3/3: Remote Control in your own Claude configuration",
                                       "  already enabled"]
     command, folder, used = enabled[0]
     assert folder == cfg.paths.hub_dir and used == str(config_dir)
@@ -1067,9 +1072,10 @@ def test_login(env, kills, tmp_path, projects, claude):
     hub_entry = {"name": "hub", "path": str(cfg.paths.hub_dir), "hub": True, "pid": None, "status": "login required"}
     write_state(env, [hub_entry], pid=4242)
     code, text = login(env, run, True, enable=enable)
-    done = ["Step 1/2: the hub, with a Claude configuration of its own",
+    done = ["Step 1/3: the hub, with a Claude configuration of its own",
             f"the hub is already logged in to Claude ({config_dir})", "",
-            "Step 2/2: Remote Control in your own Claude configuration", "  already enabled"]
+            "Step 2/3: your own Claude login (your projects' servers use it)", "  already logged in", "",
+            "Step 3/3: Remote Control in your own Claude configuration", "  already enabled"]
     assert text.splitlines() == [*done, "hub restarting"]
     assert kills == [(4242, signal.SIGUSR1)] and len(run.logins) == 1 and len(enabled) == 1
     assert queued(cfg.paths.state_file) == [{"action": "restart", "path": str(cfg.paths.hub_dir)}]
@@ -1119,6 +1125,64 @@ def test_login(env, kills, tmp_path, projects, claude):
     claude.unlink()
     code, text = login(env, missing, True)
     assert code == 1 and text.startswith("error: Claude Code (claude) not found in /usr/bin, /bin, ")
+
+
+def test_login_logs_you_in_too(env, projects, tmp_path, claude):
+    """Projects' servers run with your own Claude login: login checks it, and logs you in when needed."""
+    cfg = cli.load_config(None, env)
+    cfg.paths.hub_config_dir.mkdir(parents=True)
+    (cfg.paths.hub_config_dir / ".claude.json").write_text('{"remoteDialogSeen": true}')
+    own = {"loggedIn": False}
+    logins = []
+
+    def run(argv, **kwargs):
+        import subprocess
+        if kwargs["env"].get("CLAUDE_CONFIG_DIR") == str(cfg.paths.hub_config_dir):
+            return subprocess.CompletedProcess(argv, 0, '{"loggedIn": true}', "")
+        assert "ROUSEABOUT_MCP_TOKEN" not in kwargs["env"]
+        if argv[1:3] == ["auth", "login"]:
+            logins.append(argv[3:])
+            own["loggedIn"] = run.works
+        return subprocess.CompletedProcess(argv, 0, json.dumps(own), "")
+
+    run.works = True
+    code, text = login(env, run, True, "--sso")
+    assert code == 0 and logins == [["--sso"]]
+    assert "  you are not logged in to Claude: logging you in (claude auth login)\n  logged in\n" in text
+    own["loggedIn"], run.works = False, False
+    assert login(env, run, True) == (1, "error: you are still not logged in to Claude: run `claude auth login`, "
+                                        "then rouseabout login again")
+
+    def missing(argv, **kwargs):
+        if argv[1:3] == ["auth", "login"]:
+            raise FileNotFoundError("gone")
+        return run(argv, **kwargs)
+
+    assert login(env, missing, True) == (1, f"error: cannot run {claude}: gone")
+
+
+def test_login_check(env, projects, claude):
+    """Without a terminal: what login would still have to do (the installer asks before it starts the hub)."""
+    cfg = cli.load_config(None, env)
+    status = {"hub": False, "own": True}
+
+    def run(argv, **kwargs):
+        import subprocess
+        whose = "hub" if kwargs["env"].get("CLAUDE_CONFIG_DIR") == str(cfg.paths.hub_config_dir) else "own"
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"loggedIn": status[whose]}), "")
+
+    assert login(env, run, False, "--check") == (1, "missing: the hub's Claude login\n"
+                                                    "missing: Remote Control for the hub\n"
+                                                    "ok: your own Claude login (projects use it)\n"
+                                                    "ok: Remote Control in your own Claude configuration\n"
+                                                    "run `rouseabout login` in a terminal\n")
+    status["hub"] = True
+    cfg.paths.hub_config_dir.mkdir(parents=True)
+    (cfg.paths.hub_config_dir / ".claude.json").write_text('{"remoteDialogSeen": true}')
+    assert login(env, run, False, "--check")[0] == 0
+    claude.unlink()
+    code, text = login(env, run, False, "--check")
+    assert code == 1 and text.startswith("missing: Claude Code (claude) not found in ")
 
 
 def test_login_writes_the_hub_files_under_their_lock(env, tmp_path, projects, claude):

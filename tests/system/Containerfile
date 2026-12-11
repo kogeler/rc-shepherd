@@ -1,0 +1,25 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+# A throwaway Linux machine for the podman harness (scripts/test_system.py): systemd as PID 1, a
+# user whose systemd user manager runs (lingering, enabled by the harness), Python with the test
+# tools of requirements/dev.txt, and curl. Nothing of rouseabout itself: each suite brings it in.
+# BASE is a pinned image; the harness builds this once per distribution.
+ARG BASE
+FROM ${BASE}
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      systemd systemd-sysv dbus-user-session libpam-systemd python3 python3-venv curl ca-certificates procps \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+# PAM's account check needs a helper that a rootless container cannot run: the user manager
+# (user@.service) would fail. Everything else about the session stays as on a real machine.
+RUN useradd -m -s /bin/bash tester \
+ && printf 'account required pam_permit.so\n@include common-session-noninteractive\nsession optional pam_systemd.so\n' \
+      > /etc/pam.d/systemd-user
+# The test tools: exact versions, by hash, wheels only (as everywhere else in this repository).
+COPY dev.txt /opt/requirements-dev.txt
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
+      -r /opt/requirements-dev.txt \
+ && chown -R tester:tester /opt/venv
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

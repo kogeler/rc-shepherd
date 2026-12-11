@@ -84,6 +84,27 @@ time.sleep(60)
 """
 
 
+# Tests that start the fake claude as real processes (servers, sessions, what they start: PIDs,
+# signals, process tracking) run in the podman harness only (make test-system, which sets this):
+# on a workstation, only the tests of the Python code itself run.
+SYSTEM_TESTS = os.environ.get("ROUSEABOUT_SYSTEM_TESTS") == "1"
+SYSTEM_MODULES = ("test_tracking",)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "system: starts the fake claude as real processes; runs in the podman "
+                                       "harness (make test-system)")
+
+
+def pytest_collection_modifyitems(config, items):
+    skip = pytest.mark.skip(reason="starts real processes: runs in the podman harness (make test-system)")
+    for item in items:
+        if "fake_claude" in getattr(item, "fixturenames", ()) or item.module.__name__ in SYSTEM_MODULES:
+            item.add_marker(pytest.mark.system)
+            if not SYSTEM_TESTS:
+                item.add_marker(skip)
+
+
 class Clock:
     def __init__(self, now=1000.0):
         self.now = now

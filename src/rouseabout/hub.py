@@ -343,9 +343,14 @@ def prepare(paths: Paths) -> list[str]:
 
 def logged_in(claude_bin: str, config_dir: Path, env: dict[str, str], run=subprocess.run) -> bool | None:
     """Whether the master's configuration holds a Claude login; None when it cannot be told."""
+    return claude_logged_in(claude_bin, {**env, "CLAUDE_CONFIG_DIR": str(config_dir)}, run)
+
+
+def claude_logged_in(claude_bin: str, env: dict[str, str], run=subprocess.run) -> bool | None:
+    """Whether the Claude configuration `env` selects holds a login; None when it cannot be told."""
     try:
-        result = run([claude_bin, "auth", "status"], env={**env, "CLAUDE_CONFIG_DIR": str(config_dir)},
-                     capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        result = run([claude_bin, "auth", "status"], env=env, capture_output=True, text=True, timeout=20,
+                     stdin=subprocess.DEVNULL)
         return json.loads(result.stdout).get("loggedIn") is True
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
         return None

@@ -51,7 +51,7 @@ The same tools over stdio, for the MCP clients you run on the machine. Details i
 
 ## Installation
 
-- `install.sh` installs the checkout it belongs to (or `--source`), only under your home folder, never with `sudo`. Its only download is the build backend, at the versions and hashes pinned in `requirements/build.txt`. Read it before running it.
+- `install.py` (the one-command installer) downloads over HTTPS only (redirects too), from the repository's GitHub releases: the executable of a release, checked against that release's `SHA256SUMS.txt` and against the version it reports before it replaces anything. It writes only under your home folder, never uses `sudo`, and leaves alone what it did not install (a `uv` or `pipx` installation, a file that is not rouseabout). The checksums come from the same release as the executable: they catch a broken download, not a compromised release. Read it before running it; it is one file.
 - The standalone executables are built in CI from the tagged commit, with PyInstaller pinned by hash, and smoke-tested before they are published; check them against the release's `SHA256SUMS.txt`. Programs they start get the caller's `LD_LIBRARY_PATH`, not the libraries unpacked from the executable.
 
 ## Known limits

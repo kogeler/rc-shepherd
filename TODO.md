@@ -43,7 +43,7 @@ What has to change:
 
 - `service.py` writes a user unit and calls `systemctl --user`, and `inside_unit`
   detects a user-unit cgroup;
-- `install.sh` installs into `~/.local` and never uses `sudo`;
+- `install.py` installs into `~/.local` and never uses `sudo`;
 - a system unit has no `XDG_RUNTIME_DIR`, so the CLI and the supervisor would disagree
   on the state path (`default_state_file` in `config.py`);
 - the hub's folder and login (`~/.local/state/rouseabout`) would move with it.

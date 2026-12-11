@@ -27,10 +27,10 @@ A project is named by the shortest end of its path that no other project (nor th
 
 | Command | What it does |
 | --- | --- |
-| `login [--sso]` | Once per machine, in a terminal: logs the hub in to Claude (a plan with Remote Control) in its own configuration, and has you enable Remote Control in your own configuration if you never did. A hub that already runs is left alone when there was nothing to do; the hub's files are written only while the hub is down (it waits up to a minute for the supervisor to finish checking the hub). See [Getting started](getting-started.md) |
+| `login [--sso] [--check]` | Once per machine, in a terminal: logs the hub in to Claude (a plan with Remote Control) in its own configuration, logs you in if you are not (projects' servers use your login), and has you enable Remote Control in your own configuration if you never did. `--check` only tells what is missing, without a terminal (exit code 1 when something is). A hub that already runs is left alone when there was nothing to do; the hub's files are written only while the hub is down (it waits up to a minute for the supervisor to finish checking the hub). See [Getting started](getting-started.md) |
 | `doctor` | Checks Claude Code (and that the service finds the same one as your shell), both logins, Remote Control, lingering, the service, its `PATH`, the hub, projects, settings files and memory |
 | `config show\|check\|init [--force]` | Prints the effective configuration as JSON, validates it, or writes the commented example |
-| `completion bash\|zsh` | Prints a shell completion script (`install.sh` sets up bash); project names come from the `--config` given on the command line |
+| `completion bash\|zsh` | Prints a shell completion script (the installer sets up bash); project names come from the `--config` given on the command line |
 
 ## The service
 

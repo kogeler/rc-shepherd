@@ -15,7 +15,9 @@ rouseabout service logs -f # what the supervisor and Claude Code print
 | `the hub is not logged in to Claude` | `rouseabout login` |
 | `Remote Control is not enabled for the hub yet` | `rouseabout login` |
 | `Remote Control is not enabled in your Claude configuration yet` | `rouseabout login` (step 2: you answer Claude Code's question yourself) |
-| `not logged in to Claude: run claude auth login` | Projects' servers use your own login: `claude auth login` |
+| `not logged in to Claude: run claude auth login` | Projects' servers use your own login: `rouseabout login` logs you in (or `claude auth login`) |
+| The installer stops at `no terminal to log in with` | It ran without a terminal (a script, a pipe from another tool), and something `rouseabout login --check` lists is missing: run it in a terminal, or add `--no-login` and run `rouseabout login` later |
+| The installer says `rouseabout is installed with uv` (or `pipx`) | That installation is theirs: `uv tool upgrade rouseabout` (or `pipx upgrade`), or uninstall it first to use the installer |
 | `Claude Code (claude) not found in …` | The service does not find `claude` in its `PATH`: run `rouseabout service install` from a shell where `claude` works, or set `claude_bin` to its absolute path |
 | `doctor`: the service runs another `claude` than your shell | Same fix, if it should use the same one |
 | A project is `skip … untrusted` | `rouseabout trust <path>` in a terminal. Each project needs its own: for rouseabout, trusting the folder that holds them does not cover them |

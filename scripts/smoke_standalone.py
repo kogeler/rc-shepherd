@@ -18,8 +18,9 @@ mode uses its own temporary home folder, configuration and state.
   --systemd   `run` as a transient notify unit with a watchdog (systemd-run --user), and a
               configuration reload through the unit's main process;
   --service   `service install` writes and starts the real rouseabout.service of this
-              user, which is removed afterwards. Only on a throwaway CI machine: it also
-              writes ~/.claude.json and ~/.local/state/rouseabout there.
+              user, which is removed afterwards. Only in a throwaway container of the podman
+              harness (scripts/test_system.py): it also writes ~/.claude.json and
+              ~/.local/state/rouseabout there.
 """
 
 from __future__ import annotations
@@ -453,8 +454,9 @@ def systemd_kill(exe: Path, root: Path) -> None:
 
 
 def service(exe: Path, root: Path) -> None:
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        fail("--service changes this user's real service, ~/.claude.json and ~/.local/share: CI machines only")
+    if os.environ.get("ROUSEABOUT_THROWAWAY_MACHINE") != "1":
+        fail("--service changes this user's real service, ~/.claude.json and ~/.local/share: the podman harness "
+             "only (scripts/test_system.py, which sets ROUSEABOUT_THROWAWAY_MACHINE=1 in its containers)")
     box = Sandbox(root, home=Path.home())
     env = {**os.environ, "PATH": "/usr/bin:/bin"}
     try:

@@ -2,10 +2,14 @@
 
 ## 0.13.0
 
-The hub restarts the servers of started projects, so a change to the configuration applies from the phone.
+rouseabout installs in one command and logs the hub in right away; the hub restarts the servers of started projects, so a change to the configuration applies from the phone; everything that starts processes is tested in throwaway containers.
 
 - `restart_session`, a fifth MCP tool (the hub's, and `rouseabout mcp`'s): restarts the server of one started project, or of every started project, after reading the configuration again. Open sessions reconnect by themselves. A project whose sessions work is left alone unless `force`, and so is a server started by hand; the answer says which, and why. The hub is never restarted by a tool (`rouseabout restart hub` does it), and its instructions say to restart only when asked.
 - The configuration reference and Troubleshooting explain the 400K context the Claude apps show on 1M models (Claude Code's `auto` auto-compact window) and how to use the full window: `[defaults] env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = "1000000" }`. rouseabout sets nothing by default.
+- `install.py`, the one-command installer: `curl -fsSL https://raw.githubusercontent.com/kogeler/rouseabout/main/install.py | python3 -`. It installs the standalone executable of the latest release (or `--version`, a pull request's candidate too), checked against the release's `SHA256SUMS.txt` and the version it reports, with its bash completion; runs `rouseabout login` in your terminal, since the service cannot run the hub without it (without a terminal, `rouseabout login --check` must pass); then installs and starts the user service, restarting it only when its executable or its unit changed, and not while sessions work unless you say so (`--yes`). Run again, it does only what is missing. `--no-login`, `--no-service`, `--bin-dir`, `--uninstall [--purge]`. It replaces an `install.sh` installation and leaves `uv` and `pipx` ones to their tools. `install.sh` is gone.
+- `rouseabout login` also logs you in to Claude when you are not (projects' servers use your login), as its second step; `--check` tells what is missing without a terminal (exit code 1 when something is).
+- The README leads with what rouseabout is: one always-on Claude Code that starts, tracks, restarts and stops the others, with Claude Code's own Remote Control; and with the one-command install.
+- Tests: on your machine only the tests of the Python code run (`make test`). Everything that starts the fake `claude` as real processes, the standalone executable with its user service, and the installer run in a podman harness on Ubuntu 26.04 and Debian 13, systemd included (`make test-system`; in CI on amd64 and arm64), which also holds the 100% coverage gate. A Makefile drives both.
 
 ## 0.12.0
 

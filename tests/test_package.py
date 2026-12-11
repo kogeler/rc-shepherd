@@ -64,7 +64,7 @@ def test_project_metadata():
 
 
 def test_build_configuration():
-    # The build backend is the one install.sh installs by hash.
+    # The build backend is the one CI installs by hash to build the packages.
     pinned = re.search(r"^hatchling==(\S+) ", (REPO / "requirements" / "build.txt").read_text(), re.MULTILINE)
     assert PYPROJECT["build-system"]["requires"] == [f"hatchling=={pinned.group(1)}"]
     targets = PYPROJECT["tool"]["hatch"]["build"]["targets"]
