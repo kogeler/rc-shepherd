@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import json
 import os
 import re
@@ -68,11 +69,12 @@ def encode_project_path(path: str) -> str:
 
 
 def last_activity(cfg: Config, path: Path, root: Path | None = None) -> float | None:
-    """When a transcript of the folder last changed; `root` is where Claude Code keeps them
-    (the person's configuration unless given: the hub has its own)."""
+    """When a transcript of the folder last changed, its sessions' subagents' included (Claude Code
+    keeps those in <session>/subagents/, and the session's own is silent while they work); `root`
+    is where Claude Code keeps them (the person's configuration unless given: the hub has its own)."""
     folder = (root or cfg.paths.transcripts_root) / encode_project_path(str(path))
     times = []
-    for transcript in folder.glob("*.jsonl"):
+    for transcript in itertools.chain(folder.glob("*.jsonl"), folder.glob("*/subagents/*.jsonl")):
         try:
             times.append(transcript.stat().st_mtime)
         except OSError:

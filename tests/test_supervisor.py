@@ -571,12 +571,12 @@ def test_update_restarts_idle_servers_only(make_sup, home, tmp_path, versions):
     assert child.proc is first and state["outdated"] is True and state["claude_version"] == "claude"
     assert sum("Claude Code updated (claude -> 2.0)" in m for m in s.rec.messages("alpha")) == 1
     remove_proc(proc, C1)
-    check(60)  # no command, but the transcript changed a minute ago
+    check(3660)  # no command now, but one ran a minute ago: its result may not be in the transcript yet
     assert child.proc is first
-    s.wall = lambda: started + 3600
-    s.step()  # idle now, but checked at most every IDLE_CHECK_EVERY seconds
+    s.wall = lambda: started + 3600 + s.cfg.supervisor.idle_after
+    s.step()  # idle long enough now, but checked at most every IDLE_CHECK_EVERY seconds
     assert child.proc is first
-    check(3600)
+    check(3600 + s.cfg.supervisor.idle_after)
     assert first.poll() is not None and child.proc not in (None, first)
     assert child.claude.identity[0] == str(newer) and child.outdated is False and child.restarts == 1
     assert "restarting on the new Claude Code version (its sessions are idle)" in s.rec.messages("alpha")
@@ -616,10 +616,15 @@ def test_idle_for(make_sup, home, tmp_path, projects):
     command_of(s, child, proc, C1, S1)
     assert s.idle_for(child) is None
     remove_proc(proc, C1)
+    # Once it ends, idle since it was last seen working, however old the transcripts: the session
+    # may not have written its result yet.
+    s.wall = lambda: base + 630
+    assert s.idle_for(child) == 30
     # What a command left in the background still runs (its shell, which led the session, is gone).
     fake_proc(proc, C2, ["npm", "run", "dev"], str(worktree), 1, sid=C1, env=marks)
-    assert s.idle_for(child) is None
+    assert s.idle_for(child) is None and child.working_seen == base + 630
     remove_proc(proc, C2)
+    s.wall, child.working_seen = (lambda: base + 600), 0.0  # as if last seen working long ago
     # Not this server's work: another server's command, an unmarked process, a zombie.
     fake_proc(proc, C1, ["make"], str(worktree), 1, sid=C1, env={**marks, sv.SERVER_VAR: "other"})
     fake_proc(proc, C2, ["make"], str(worktree), 1, sid=C2)

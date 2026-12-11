@@ -149,6 +149,23 @@ def test_trust_helpers(load, projects, home):
     assert not is_trusted(cfg, a)
 
 
+def test_last_activity_counts_subagents(load, projects, home):
+    """While subagents work, the session's own transcript is silent: Claude Code writes theirs in
+    <session>/subagents/."""
+    path = projects.add("a", age=3600)
+    cfg = load("")
+    main = last_activity(cfg, path)
+    folder = home / ".claude" / "projects" / encode_project_path(str(path))
+    sub, other = folder / "s" / "subagents" / "agent-1.jsonl", folder / "s" / "tool-results" / "x.jsonl"
+    for f in (sub, other):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("{}")  # `other`, written now, is no transcript
+    os.utime(sub, (main - 60, main - 60))
+    assert last_activity(cfg, path) == main
+    os.utime(sub, (main + 600, main + 600))
+    assert last_activity(cfg, path) == main + 600
+
+
 def test_last_activity_ignores_vanished_files(load, projects, monkeypatch):
     path = projects.add("a")
     cfg = load("")

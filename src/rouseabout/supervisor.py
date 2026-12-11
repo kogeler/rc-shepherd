@@ -252,6 +252,7 @@ class Child:
     memory: int | None = None
     next_memory: float = 0.0
     idle_since: float | None = None  # wall time since which its sessions are idle, as last read
+    working_seen: float = 0.0  # wall time it was last seen working (a command of its sessions running)
     next_idle_read: float = 0.0
     is_hub: bool = False
     label: str = ""
@@ -685,27 +686,33 @@ class Supervisor:
         whatever the command leaves in the background stays, while a session's helpers (its
         MCP servers) stay in the session's. A session whose folder cannot be read counts as
         working too. Otherwise the server is idle since the latest of: a transcript change in
-        the project folder or in a session's folder (a worktree), the server's start, and the
-        time it was opened or refreshed.
+        the project folder or in a session's folder (a worktree), subagents' included, the
+        server's start, the time it was opened or refreshed, and the last time it was seen
+        working (a command that just ended may not be in the transcript yet).
         """
         marks = self.marks() if marks is None else marks
         server = child.proc.pid
         sessions = procscan.children_of(server, self.proc_root)
         inside = {server} | {marks[pid][1] for pid in sessions if pid in marks}
         if any(sid not in inside for started_by, sid in marks.values() if started_by == child.server_id):
-            return None
+            return self._seen_working(child)
         folders = {child.path}
         for session in sessions:
             cwd = procscan.cwd_of(session, self.proc_root)
             if cwd is None:
-                return None
+                return self._seen_working(child)
             folders.add(Path(cwd))
         paths = self.cfg.paths  # the hub's sessions write their transcripts in its own configuration
         root = paths.hub_config_dir / "projects" if child.is_hub else paths.transcripts_root
         opened = self.opened.get(child.path, 0.0)
         latest = max([last_activity(self.cfg, folder, root) or 0.0 for folder in folders]
-                     + [child.started_wall, opened])
+                     + [child.started_wall, opened, child.working_seen])
         return max(self.wall() - latest, 0.0)
+
+    def _seen_working(self, child: Child) -> None:
+        """idle_for of a server seen working now."""
+        child.working_seen = self.wall()
+        return None
 
     def reload_config(self, apply: bool) -> str | None:
         """Read the configuration file again (`apply`: restart the servers whose options changed).

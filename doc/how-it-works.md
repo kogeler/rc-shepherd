@@ -31,7 +31,7 @@ A folder reached through a symbolic link must pass the rules as the folder it le
 
 ## Idle
 
-A server is idle when nothing its sessions started still runs, and nothing changed, since it started or was last asked for, in the transcripts of its project or of its sessions' folders (worktrees). Claude Code runs each command of a session in a process session of its own, where what the command leaves in the background stays too: any of them running means work. A session's helpers (its MCP servers) stay in the session's own process session and do not count. Idle time drives:
+A server is idle when nothing its sessions started still runs, and nothing changed, since it started, was last asked for or was last seen working (checked every 30 s), in the transcripts of its project or of its sessions' folders (worktrees), their subagents' included (Claude Code keeps those in `<session>/subagents/`, and the session's own transcript stays silent while they work). Claude Code runs each command of a session in a process session of its own, where what the command leaves in the background stays too: any of them running means work. A session's helpers (its MCP servers) stay in the session's own process session and do not count. Transcripts are read by folder: a Claude Code session that rouseabout did not start (in a terminal, an editor) keeps the project's server from being idle too. Idle time drives:
 
 - `idle_stop`: a started project idle this long is closed (checked every 30 s);
 - `restart_on_update = "idle"`: after a Claude Code update, a server moves to the new version once idle for `idle_after`;
