@@ -127,9 +127,19 @@ class Harness:
     def start(self, image: str, name: str) -> str:
         """A container with systemd up and the test user's manager running; its uid."""
         self.podman("run", "-d", "--name", name, "--systemd=always", "--network=none", image)
-        state = self.podman("exec", name, "systemctl", "is-system-running", "--wait", check=False, timeout=180)
-        if state.stdout.decode().strip() not in ("running", "degraded"):
-            raise SystemExit(f"FAIL: systemd did not come up in {name}: {state.stdout.decode().strip()}")
+        deadline = time.monotonic() + 180
+        while True:  # systemd may not take connections yet right after the start
+            state = self.podman("exec", name, "systemctl", "is-system-running", "--wait", check=False, timeout=180)
+            said = (state.stdout + state.stderr).decode(errors="replace").strip()
+            if state.stdout.decode().strip() in ("running", "degraded"):
+                break
+            if time.monotonic() > deadline:
+                status = self.podman("inspect", "--format", "{{.State.Status}} (exit code {{.State.ExitCode}})",
+                                     name, check=False).stdout.decode().strip()
+                logs = self.podman("logs", "--tail", "60", name, check=False)
+                raise SystemExit(f"FAIL: systemd did not come up in {name}: {said or 'no answer'}\n"
+                                 f"container: {status}\n{(logs.stdout + logs.stderr).decode(errors='replace')}")
+            time.sleep(1)
         uid = self.podman("exec", name, "id", "-u", "tester").stdout.decode().strip()
         self.podman("exec", name, "loginctl", "enable-linger", "tester")
         deadline = time.monotonic() + 60
