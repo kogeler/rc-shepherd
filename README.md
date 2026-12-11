@@ -6,7 +6,7 @@
 
 The **hub** is a Claude Code that rouseabout keeps running on your Linux machine, always one tap away in the Claude app, on your phone or on the web. Tell it "start api": seconds later a Claude Code for that project is up, ready to pick in the same app. The hub tracks it, restarts it when you ask, and closes it once you stop using it.
 
-No SSH, no tmux, no third-party orchestrator: only Claude Code's own [Remote Control](https://code.claude.com/docs/en/remote-control) and the official Claude app. And the hub reaches only the folders you trusted, with nothing but five tools: no shell, no files, no web.
+No SSH, no tmux, no third-party orchestrator: only Claude Code's own [Remote Control](https://code.claude.com/docs/en/remote-control) and the official Claude app. And the hub reaches only the folders you trusted, with nothing but six tools: no shell, no files, no web.
 
 [![CI](https://github.com/kogeler/rouseabout/actions/workflows/ci.yml/badge.svg)](https://github.com/kogeler/rouseabout/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -22,7 +22,7 @@ Remote Control serves one folder per process, and the Claude app can only pick a
 
 - 💬 **Claude Code runs Claude Code.** Ask in plain words; the hub starts, lists, restarts and stops the others through Claude Code's own Remote Control. Nothing to install on your phone but the Claude app.
 - 📱 **Any trusted project, on demand.** Every folder you trusted under your project roots, by name: `api`, or `work/api`.
-- 🔒 **A hub that can do nothing else.** Only the folders you trusted, and no shell, no files, no web: five tools to list, start, track, restart and stop projects.
+- 🔒 **A hub that can do nothing else.** Only the folders you trusted, and no shell, no files, no web: six tools to list, start, track, restart and stop projects, and to restart itself.
 - 🪶 **Cheap when idle.** Unused projects close by themselves after 4 idle hours; nothing to declare per project.
 - 🛡️ **Nothing escapes it.** Crashes restart with backoff, a watchdog restarts a hung supervisor, every process a server starts is tracked.
 - 🔄 **Update-aware.** Servers move to a new Claude Code once their sessions are idle.

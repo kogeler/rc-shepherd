@@ -4,7 +4,7 @@ The hub is one Remote Control server that rouseabout always runs. In the Claude 
 
 ## Its tools
 
-Five tools of an MCP server that the supervisor runs on `127.0.0.1`:
+Six tools of an MCP server that the supervisor runs on `127.0.0.1`:
 
 | Tool | What it does |
 | --- | --- |
@@ -12,9 +12,10 @@ Five tools of an MCP server that the supervisor runs on `127.0.0.1`:
 | `start_session` | Starts a project's server, named as in `list_projects` (`api`, `work/api`) or by path, waits until it is up and returns the environment name to pick in the app (the name the server runs with) and the permission mode its sessions run in; a server whose settings file changed since it started is reported, not "ready". `permission_mode` (optional) sets that mode: see [Permission modes](#permission-modes) |
 | `list_sessions` | The running servers: environment name, state, memory, idle time, when a started one closes, the permission mode of a project's sessions, and the Claude Code version each one runs (an older one until it restarts after an update) |
 | `stop_session` | Stops a started project; refused while its sessions work, unless `force`. A server started by hand is left running: the project is only forgotten |
-| `restart_session` | Restarts the server of a started project, or of every started project without `project`, after reading the configuration again: a change to it (`[defaults].env`, say) applies without `rouseabout reload --apply` in a terminal. Open sessions reconnect by themselves. A project whose sessions work is left alone unless `force` (interrupting them), and so is a server started by hand; it says which, and why. Never the hub (`rouseabout restart hub` does it) |
+| `restart_session` | Restarts the server of a started project, or of every started project without `project`, after reading the configuration again: a change to it (`[defaults].env`, say) applies without `rouseabout reload --apply` in a terminal. Open sessions reconnect by themselves. A project whose sessions work is left alone unless `force` (interrupting them), and so is a server started by hand; it says which, and why. Never the hub (`restart_hub` does it) |
+| `restart_hub` | Restarts the hub's own server (its sessions disconnect for a moment and reconnect), after reading the configuration again, so that what changed applies to it: `[hub] name`, `[defaults] capacity`, or the hub's own Claude configuration. It answers first and restarts a few seconds later. The projects' servers keep running: one whose options changed waits for `restart_session`, as after `rouseabout reload`. Refused, with nothing restarted, if the configuration is invalid. With `service`: all of rouseabout instead (after an update of rouseabout, or for `[hub] port`). The supervisor stops every server and exits, and systemd (`Restart=always`) starts it again, with its version and configuration of then and the started projects; the hub is back in about half a minute. Refused unless rouseabout runs as its systemd service, when what systemd would start fails `rouseabout config check`, and while a started project's sessions work, unless `force` (interrupting them) |
 
-The hub can only name a project that discovery lists: never an arbitrary folder. The supervisor checks every request against discovery itself, and refuses to stop or restart the hub.
+The hub can only name a project that discovery lists: never an arbitrary folder. The supervisor checks every request against discovery itself, and refuses to stop the hub; only `restart_hub` restarts it.
 
 ### Permission modes
 
@@ -33,7 +34,7 @@ A project's server passes its permission mode to every session it starts (`claud
 - `[hub].permission_mode = ""` gives these projects `[defaults].permission_mode`. `rouseabout open` always uses `[defaults]` for a project it starts, and keeps the mode of one already started.
 - The mode survives a service restart with the project (`open.json`). Your Claude Code's own settings can still forbid a mode (for example `permissions.disableBypassPermissionsMode`).
 
-The hub always runs: no tool stops or restarts it or rouseabout, and its instructions tell it so. It stops or restarts the server of a project only when asked (a started project closes by itself once idle), and says whose server it means.
+The hub always runs: no tool stops it or rouseabout, `restart_hub` restarts them only when the person asks for it, and its instructions tell it so. It stops or restarts the server of a project only when asked (a started project closes by itself once idle), and says whose server it means.
 
 ## How it is locked down
 
@@ -80,7 +81,7 @@ The client must start it as the user who runs the service. Many clients pass the
 - Before each start it rewrites the hub folder and settings and checks the hub's login (`claude auth status` with its configuration). Without a login, or with Remote Control not yet enabled in its configuration, the hub waits, and `status`, `doctor` and the logs say `rouseabout login`. While `login` holds the hub's files, the hub waits for it (an ordinary retry).
 - A `.claude.json` in the hub's configuration that cannot be read as JSON is left as it is (it holds the answer to "Enable Remote Control?"), and the hub does not start until it is fixed or removed.
 - A Remote Control you start by hand in the hub's folder is never taken for the hub: it has none of its restrictions. `doctor` warns about it.
-- `rouseabout restart hub` restarts it (`hub` always names the hub; a project called `hub` gets a longer name, such as `projects/hub`). It never closes for being idle and is never closed to make room under `max_servers`; it counts towards it.
+- `restart_hub` from a chat, or `rouseabout restart hub` in a terminal, restarts it (`hub` always names the hub; a project called `hub` gets a longer name, such as `projects/hub`). It never closes for being idle and is never closed to make room under `max_servers`; it counts towards it.
 
 ## Started projects
 

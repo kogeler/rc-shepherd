@@ -42,11 +42,13 @@ REAP_WAIT = 5.0  # seconds claude gets to stop after Ctrl+C
 LOCK_NAME = "hub.lock"  # in the hub's data folder: who may write its files now
 SERVER = "rouseabout"  # the MCP server's name in .mcp.json and in permission rules
 URL_VAR, TOKEN_VAR = "ROUSEABOUT_MCP_URL", "ROUSEABOUT_MCP_TOKEN"
-TOOL_NAMES = ("list_projects", "start_session", "list_sessions", "stop_session", "restart_session")
+TOOL_NAMES = ("list_projects", "start_session", "list_sessions", "stop_session", "restart_session", "restart_hub")
 Run = Callable[[dict[str, Any]], Any]  # what a tool runs, given its checked arguments
-# Its server serves the very sessions that would ask (and rouseabout mcp has no business with it).
-HUB_NOT_RESTARTED = ("the hub is never restarted by a tool: `rouseabout restart hub` in a terminal on this "
-                     "machine does it")
+# Its server serves the very sessions that would ask: restart_hub restarts it once it has answered.
+HUB_NOT_RESTARTED = "restart_session leaves the hub alone: restart_hub restarts it"
+# restart_hub: seconds between its answer and the restart (the answer, and the hub's reply to the user,
+# go out first). With service, systemd starts rouseabout again RestartSec (service.py) after it exits.
+RESTART_DELAY = 5.0
 # Denied whatever the probe below reports (some exist only in some versions or setups).
 DENIED_TOOLS = ("Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
                 "Agent", "Task", "SendMessage", "ListAgents", "Workflow", "Skill", "CronCreate",
@@ -97,11 +99,18 @@ return.
   a project, when the user asks for it (after they changed rouseabout's configuration, for
   example: it is read again first). Their sessions reconnect by themselves. Ask before using
   `force`: it interrupts work in progress.
+- `restart_hub`: restarts your own Claude Code, this hub, after reading rouseabout's
+  configuration again, only when the user asks you to restart the hub (after they changed
+  settings, for example). The projects' servers keep running. With `service`, only when the
+  user asks to restart rouseabout itself (after they updated it, for example): every started
+  project's server restarts too. Either way this conversation disconnects for a moment
+  (about half a minute with `service`) and reconnects by itself: tell the user so before.
+  Ask before using `force`: it interrupts work in progress.
 
 A started project closes by itself once it is idle: never offer to stop one, and never
 stop one the user did not name. Call it "the server of <project>", never "the server" or
-"the service" alone. You are the hub: you always run, you cannot stop or restart yourself
-or rouseabout, and nothing here ever requires it.
+"the service" alone. You are the hub: you always run, you cannot stop yourself or
+rouseabout, and you restart them only when the user asks for it.
 
 When a project is not trusted, only the user can fix it, in a terminal on this machine:
 `rouseabout trust <path>`. A folder the tools do not list is not a project: the user's
@@ -460,7 +469,7 @@ def _reap(pid: int) -> None:
 
 
 def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_session: Run,
-          restart_session: Run) -> list[Tool]:
+          restart_session: Run, restart_hub: Run) -> list[Tool]:
     """The tools (TOOL_NAMES): the hub's MCP server runs them in the supervisor (HubTools),
     `rouseabout mcp` through the supervisor's state file and requests (client.LocalTools)."""
     project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
@@ -489,6 +498,17 @@ def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_sessi
                                                            "every started project"},
               "force": {"type": "boolean", "description": "restart even while sessions work"}},
              (), restart_session),
+        Tool("restart_hub", "Restart the hub's own Claude Code (its server and sessions) when the user asks for "
+             "it, a few seconds after this answer and after reading rouseabout's configuration again, so that "
+             "changed settings apply; the projects' servers keep running. This conversation disconnects for a "
+             "moment and reconnects by itself. With service, restart all of rouseabout instead (its systemd "
+             "service, so that a new version applies too): every started project's server restarts as well, "
+             "and this conversation is back in about half a minute; refused while a project's sessions work, "
+             "unless force (it interrupts them).",
+             {"service": {"type": "boolean", "description": "restart all of rouseabout, every project's server "
+                                                            "included, not only the hub"},
+              "force": {"type": "boolean", "description": "with service: restart even while sessions work"}},
+             (), restart_hub),
     ]
 
 
@@ -516,6 +536,19 @@ def restarted(servers: list[dict[str, Any]], skipped: list[dict[str, Any]]) -> d
     return {"restarted": servers, "skipped": skipped, "next": after}
 
 
+def restarting(service: bool) -> dict[str, Any]:
+    """What restart_hub returns once the hub (or, with `service`, all of rouseabout) is on its way to restart."""
+    if service:
+        return {"restarting": "rouseabout", "in_seconds": RESTART_DELAY,
+                "next": "rouseabout stops in a few seconds and systemd starts it again: tell the user that this "
+                        "conversation disconnects for about half a minute and reconnects by itself, and that started "
+                        "projects start again (their open sessions reconnect)"}
+    return {"restarting": "hub", "in_seconds": RESTART_DELAY,
+            "next": "the hub's Claude Code restarts in a few seconds, with the configuration read again: tell the "
+                    "user that this conversation disconnects for a moment and reconnects by itself; the projects' "
+                    "servers keep running"}
+
+
 class HubTools:
     """The MCP tools, run against a Supervisor (through its loop: see Supervisor.submit)."""
 
@@ -526,7 +559,8 @@ class HubTools:
         sup = self.sup
         return tools(lambda a: sup.submit(sup.tool_projects), self.start, lambda a: sup.submit(sup.tool_sessions),
                      lambda a: sup.submit(lambda: sup.tool_stop(a["project"], a.get("force", False))),
-                     self.restart)
+                     self.restart, lambda a: sup.submit(lambda: sup.tool_restart_hub(a.get("service", False),
+                                                                                     a.get("force", False))))
 
     def restart(self, arguments: dict[str, Any]) -> dict[str, Any]:
         done = self.sup.submit(lambda: self.sup.tool_restart(arguments.get("project"), arguments.get("force", False)))

@@ -4,7 +4,7 @@ The entry point for AI agents working on this repository. Read it first, then fo
 
 ## The project
 
-rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use five MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
+rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use six MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
 
 ## Layout
 

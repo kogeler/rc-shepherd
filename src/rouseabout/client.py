@@ -23,6 +23,7 @@ from rouseabout import activation, hub, mcp
 from rouseabout.config import Config, ConfigError, UnsafeStateDir, private_dir
 from rouseabout.discovery import DiscoveryError, discover
 from rouseabout.supervisor import (
+    RESTART_CHECK_TIMEOUT,
     SETTINGS_CHANGED,
     projects_listing,
     request,
@@ -55,6 +56,12 @@ rouseabout runs the Claude Code Remote Control servers of the projects on this m
   without a project, when the user asks for it (after they changed rouseabout's
   configuration, for example: it is read again first). Their sessions reconnect by
   themselves. Ask before using `force`: it interrupts work in progress.
+- `restart_hub`: restarts the hub's Claude Code after reading rouseabout's configuration
+  again, when the user asks for it; the projects' servers keep running. With `service`,
+  restarts all of rouseabout (its systemd service), every started project's server
+  included, only when the user asks for it, after they updated rouseabout for example:
+  systemd starts it again within about half a minute. Ask before using `force`: it
+  interrupts work in progress.
 
 When a project is not trusted, only the user can fix it, in a terminal:
 `rouseabout trust <path>`. A folder the tools do not list is not a project: rouseabout's
@@ -230,7 +237,7 @@ class LocalTools:
 
     def tools(self) -> list[mcp.Tool]:
         return hub.tools(*(self._tool(run) for run in (self.projects, self.start, self.sessions, self.stop,
-                                                       self.restart)))
+                                                       self.restart, self.restart_hub)))
 
     def _tool(self, run: Callable[[Config, dict[str, Any]], Any]) -> hub.Run:
         def tool(arguments: dict[str, Any]) -> Any:
@@ -325,6 +332,23 @@ class LocalTools:
                     "status": final[path]} for path in targets]
         return hub.restarted(servers, [{"project": labels.get(path) or Path(str(path)).name, "reason": reason}
                                        for path, reason in skipped.items()])
+
+    def restart_hub(self, cfg: Config, arguments: dict[str, Any]) -> dict:
+        """As the hub's restart_hub, through one request, which the supervisor rejects when it does nothing."""
+        state = read_state(cfg)
+        service = arguments.get("service", False)
+        request_id = request(cfg.paths.state_file, {"action": "restart_hub", "service": service,
+                                                     "force": arguments.get("force", False)})
+        poke(state)
+        # The supervisor first runs `config check` of what systemd would start: up to RESTART_CHECK_TIMEOUT.
+        handled = wait_state(cfg, RESTART_CHECK_TIMEOUT + 10, lambda s: s if _handled(s, request_id) else None,
+                             self.clock, self.sleep)
+        if handled is None:
+            raise CliError("the supervisor is still at it: check list_sessions in a moment")
+        rejected = [r for r in handled.get("rejected") or [] if isinstance(r, dict) and r.get("id") == request_id]
+        if rejected:
+            raise CliError(str(rejected[0].get("reason")))
+        return hub.restarting(service)
 
 
 def server_state(project: dict | None, asked: float, now: float,

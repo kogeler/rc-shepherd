@@ -165,7 +165,7 @@ def render_unit(command: list[str], path_env: str, config: Path | None = None) -
         "ExecReload=/bin/kill -HUP $MAINPID",
         "KillMode=mixed",
         "TimeoutStopSec=30",
-        "Restart=always",
+        "Restart=always",  # also after a clean exit: restart_hub stops the supervisor so that it starts again
         "RestartSec=15",
         f"RestartPreventExitStatus={CONFIG_EXIT}",
         "",
