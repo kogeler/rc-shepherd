@@ -11,6 +11,11 @@
       print X.Y.Z-prN.gSHA7 when .version differs from the base, nothing otherwise.
   notes --output FILE
       write the CHANGELOG.md section of .version as release notes.
+  pr-body --base X.Y.Z --body FILE --output FILE
+      write the body of a pull request (FILE) with its changelog part: the CHANGELOG.md
+      section of .version when it differs from the base, a line saying it releases
+      nothing otherwise, between PR_START and PR_END at its end (replaced where it is
+      already). The rest of the body, its author's, is kept as it is.
   server-json --output FILE
       write the MCP Registry entry (server.json) of .version: the PyPI package, run as
       `rouseabout mcp` over stdio. The registry checks that the package's description
@@ -34,6 +39,9 @@ MCP_SCHEMA = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.s
 MCP_TITLE = "rouseabout"
 # At most 100 characters (the schema's limit).
 MCP_DESCRIPTION = "Start, list and stop the Remote Control servers of your Claude Code projects on a Linux machine"
+# The part of a pull request's body that the PR body workflow (pr-body.yml) writes.
+PR_START, PR_END = "<!-- rouseabout-changelog:start -->", "<!-- rouseabout-changelog:end -->"
+PR_BODY_MAX = 65_536  # characters: GitHub's limit for a pull request's body
 
 
 class MetaError(ValueError):
@@ -95,6 +103,32 @@ def notes(root: Path = REPO) -> str:
     return f"{changelog_section(version, root)}\n\nFull changelog: {REPOSITORY_URL}/blob/v{version}/CHANGELOG.md\n"
 
 
+def pr_changelog(base: str, root: Path = REPO) -> str:
+    """What a pull request releases: the changelog section of its raised .version, or nothing."""
+    version = current(root)
+    if parse(version, ".version") == parse(base, "base version"):
+        return f"Releases nothing: `.version` stays {version}."
+    section = changelog_section(version, root)
+    if PR_START in section or PR_END in section:
+        raise MetaError(f"CHANGELOG.md section {version} holds a marker of the pull request's body")
+    return f"## {version}\n\n{section}"
+
+
+def pr_body(body: str, base: str, root: Path = REPO) -> str:
+    """`body` with its changelog part, between PR_START and PR_END: replaced where it is, else at the end."""
+    body = body.replace("\r\n", "\n")
+    starts, ends = body.count(PR_START), body.count(PR_END)
+    if starts != ends or starts > 1 or (starts and body.index(PR_END) < body.index(PR_START)):
+        raise MetaError("the changelog markers of the pull request's body are broken: fix them in its description")
+    before, _, rest = body.partition(PR_START)
+    after = rest.partition(PR_END)[2]
+    block = f"{PR_START}\n{pr_changelog(base, root)}\n{PR_END}"
+    updated = "\n\n".join(part for part in (before.strip(), block, after.strip()) if part) + "\n"
+    if len(updated) > PR_BODY_MAX:
+        raise MetaError(f"the pull request's body would exceed GitHub's {PR_BODY_MAX} characters")
+    return updated
+
+
 def server_json(root: Path = REPO) -> dict:
     version = current(root)
     name = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]
@@ -136,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
     p_candidate.add_argument("--sha", required=True)
     p_notes = commands.add_parser("notes")
     p_notes.add_argument("--output", type=Path, required=True)
+    p_body = commands.add_parser("pr-body")
+    p_body.add_argument("--base", required=True)
+    p_body.add_argument("--body", type=Path, required=True)
+    p_body.add_argument("--output", type=Path, required=True)
     p_server = commands.add_parser("server-json")
     p_server.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -144,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
             print(check(args.base, args.published, args.latest_release))
         elif args.command == "candidate":
             print(candidate(args.base, args.pr, args.sha))
+        elif args.command == "pr-body":
+            args.output.write_text(pr_body(args.body.read_text(encoding="utf-8"), args.base), encoding="utf-8")
+            print(f"pull request body: {pr_changelog(args.base).splitlines()[0]}")
         elif args.command == "server-json":
             document = server_json()
             args.output.parent.mkdir(parents=True, exist_ok=True)
