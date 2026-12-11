@@ -66,6 +66,7 @@ A server is idle when nothing its sessions started still runs, and nothing chang
 | `$XDG_RUNTIME_DIR/rouseabout/state.json` | What `status` and `rouseabout mcp` show (each server's idle time as read every 30 seconds); written every second, removed at a clean stop |
 | `$XDG_RUNTIME_DIR/rouseabout/open.json` | The started projects and when each was last asked for |
 | `$XDG_RUNTIME_DIR/rouseabout/hub-settings.json` | The hub's settings (its tools), written before each start of the hub |
+| `$XDG_RUNTIME_DIR/rouseabout/settings/` | With `memory_dir`: each project's server's settings file, written before each of its starts |
 | `$XDG_RUNTIME_DIR/rouseabout/requests/` | Requests from the CLI and `rouseabout mcp` |
 | `$XDG_RUNTIME_DIR/rouseabout/supervisor.lock` | One supervisor at a time; the CLI checks who holds it |
 | `~/.local/state/rouseabout/` | The hub's folder, its Claude configuration and login, the setup folder |

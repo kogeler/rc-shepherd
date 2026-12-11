@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -98,9 +99,42 @@ def test_build_command_options(monkeypatch):
         "c", "remote-control", "--spawn", "worktree", "--capacity", "2", "--name", "box/team/app",
         "--permission-mode", "acceptEdits", "--settings", "/s.json", "--chrome", "--verbose"]
     assert sv.build_command("c", path, ServerOptions(chrome="off"))[-1] == "--no-chrome"
+    # The settings file written for the server (memory_dir) replaces the one of the options.
+    assert sv.build_command("c", path, opts, "/run/w.json")[10:12] == ["--settings", "/run/w.json"]
+    assert "--settings" not in sv.build_command("c", path, opts, "")
     # extra_args come last and win over create_session.
     assert sv.build_command("c", path, ServerOptions(create_session=False, extra_args=("--create-session-in-dir",)))[
         -2:] == ["--no-create-session-in-dir", "--create-session-in-dir"]
+
+
+def test_memory_dir_and_the_settings_file_written_for_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(sv.socket, "gethostname", lambda: "box")
+    path, state = Path("/p/team/app"), tmp_path / "run" / "state.json"
+    assert sv.memory_dir(path, ServerOptions()) is None
+    opts = ServerOptions(memory_dir="/m/{host}/{parent}-{name}")
+    assert sv.memory_dir(path, opts) == Path("/m/box/team-app")
+    # Without memory_dir, the options' own settings file (or none); with it, one per project folder.
+    assert sv.settings_file(state, path, ServerOptions(settings="/s.json")) == "/s.json"
+    assert sv.settings_file(state, path, ServerOptions()) == ""
+    written = Path(sv.settings_file(state, path, opts))
+    assert written.parent == state.parent / "settings" and written.suffix == ".json"
+    assert sv.settings_file(state, Path("/p/other/app"), opts) != str(written)
+    memory = tmp_path / "memory" / "app"
+    sv.write_server_settings(written, opts, memory)
+    assert json.loads(written.read_text()) == {"autoMemoryDirectory": str(memory)}
+    assert memory.is_dir() and written.stat().st_mode & 0o777 == 0o600
+    assert written.parent.stat().st_mode & 0o777 == 0o700
+    # The options' settings file is kept, but for the memory folder, which memory_dir decides.
+    own = tmp_path / "own.json"
+    own.write_text('{"model": "x", "autoMemoryDirectory": "/elsewhere"}')
+    sv.write_server_settings(written, replace(opts, settings=str(own)), memory)
+    assert json.loads(written.read_text()) == {"model": "x", "autoMemoryDirectory": str(memory)}
+    own.write_text("[]")
+    with pytest.raises(ValueError, match="is not a JSON object"):
+        sv.write_server_settings(written, replace(opts, settings=str(own)), memory)
+    own.write_text("{")
+    with pytest.raises(ValueError):
+        sv.write_server_settings(written, replace(opts, settings=str(own)), memory)
 
 
 def test_logger_text_and_json():
@@ -1711,7 +1745,51 @@ def test_settings_file_changed_after_the_start(make_sup, home, tmp_path):
     assert s.settings_changed(child) is True
     s.stop_children([child])
     assert s.settings_changed(child) is False
-    assert sv.settings_stamp(ServerOptions()) is None
+    assert sv.settings_stamp(()) == ()
+    assert sv.settings_stamp((str(settings),)) == (None,)  # gone
+
+
+def test_memory_dir_gives_each_server_a_settings_file_of_its_own(make_sup, home, tmp_path, fake_claude):
+    """Remote Control takes one settings file: the one of [defaults] and the memory folder go into a
+    file written before each start, in the state folder; the hub never gets one."""
+    _, log = fake_claude
+    own = tmp_path / "settings.json"
+    own.write_text('{"model": "x"}')
+    s = make_sup(f'[defaults]\nsettings = "{own}"\nmemory_dir = "{tmp_path}/memory/{{name}}"\n', hub=True)
+    s.step()
+    child = alpha(s, home)
+    written = Path(sv.settings_file(s.cfg.paths.state_file, child.path, child.options))
+    assert child.settings_files == (str(own), str(written))
+    memory = tmp_path / "memory" / "alpha"
+    assert json.loads(written.read_text()) == {"model": "x", "autoMemoryDirectory": str(memory)} and memory.is_dir()
+    assert wait_for(lambda: len([c for c in calls(log) if "argv" in c]) == 2)
+    argv = {c["cwd"]: c["argv"] for c in calls(log) if "argv" in c}
+    assert argv[str(child.path)][argv[str(child.path)].index("--settings") + 1] == str(written)
+    hub_argv = argv[str(s.cfg.paths.hub_dir)]
+    assert hub_argv[hub_argv.index("--settings") + 1] == str(s.cfg.paths.hub_settings)
+    assert s.settings_changed(child) is False
+    # A change to either file is flagged, and `reload --apply` writes the file again.
+    os.utime(written, ns=(1, 1))
+    assert s.settings_changed(child) is True
+    first = child.proc
+    s.sync(apply=True)
+    s.step()
+    assert child.proc not in (None, first) and s.settings_changed(child) is False
+    own.write_text('{"model": "y"}')
+    assert s.settings_changed(child) is True
+    s.sync(apply=True)
+    s.step()
+    assert json.loads(written.read_text())["model"] == "y" and s.settings_changed(child) is False
+
+
+def test_server_whose_settings_file_cannot_be_written_is_retried(make_sup, home, tmp_path):
+    (tmp_path / "memory").write_text("a file")
+    s = make_sup(f'[defaults]\nmemory_dir = "{tmp_path}/memory/{{name}}"\n')
+    s.step()
+    child = alpha(s, home)
+    assert child.proc is None and child.failures == 1
+    assert child.last_error.startswith("cannot start: cannot write its settings file: ")
+    assert child.last_error in s.rec.messages("alpha")
 
 
 def test_what_the_supervisor_runs_gets_no_hub_or_systemd_variables(on_demand):

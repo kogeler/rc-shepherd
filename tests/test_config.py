@@ -143,6 +143,7 @@ name_template = "{host}-{name}"
 extra_args = ["--verbose"]
 env = { B = "2", A = "1" }
 create_session = false
+memory_dir = "~/memory/{parent}-{name}"
 
 [hub]
 port = 4567
@@ -171,6 +172,8 @@ log_format = "json"
     assert (d.allow, d.deny, d.interval, d.max_servers) == (["a*"], ["*-old"], 120.0, 4)
     assert cfg.defaults.env == (("A", "1"), ("B", "2")) and cfg.defaults.extra_args == ("--verbose",)
     assert cfg.defaults.create_session is False and cfg.defaults.spawn == "worktree"
+    assert cfg.defaults.memory_dir == str(home / "memory" / "{parent}-{name}")
+    assert load("").defaults.memory_dir == ""  # Claude Code's own place
     s = cfg.supervisor
     assert (s.backoff_base, s.backoff_max, s.healthy_after, s.stop_timeout) == (1, 60, 300, 3)
     assert (s.min_free_memory, s.on_failure_after, s.log_format, s.idle_after) == (2**30, 2, "json", 600)
@@ -241,6 +244,9 @@ log_format = "json"
                                                  "absolute path"),
     ("[supervisor]\nclaude_bin = \"\"", "supervisor.claude_bin: must be a command name"),
     ("[defaults]\nsettings = \"rc.json\"", "defaults.settings: path 'rc.json' must be absolute or start with ~/"),
+    ("[defaults]\nmemory_dir = \"{name}\"", "defaults.memory_dir: path '{name}' must be absolute or start with ~/"),
+    ("[defaults]\nmemory_dir = \"~/m/{nope}\"", "defaults.memory_dir: invalid template"),
+    ("[defaults]\nmemory_dir = 1", "defaults.memory_dir: must be a string"),
     # What the supervisor alone hands out: its marks, the hub's MCP access, systemd's socket.
     ("[defaults]\nenv = { ROUSEABOUT_MCP_TOKEN = \"x\", NOTIFY_SOCKET = \"/run/n\" }",
      "defaults.env: reserved for rouseabout and systemd: NOTIFY_SOCKET, ROUSEABOUT_MCP_TOKEN"),
@@ -263,7 +269,7 @@ def test_extra_args_safe_flags_and_allow_bypass(load):
 def test_hub_options_are_fixed(load):
     cfg = load('[defaults]\npermission_mode = "bypassPermissions"\nallow_bypass = true\ncapacity = 4\n'
                'settings = "/s.json"\nenv = { A = "1" }\nextra_args = ["--verbose"]\ncreate_session = false\n'
-               '[hub]\nname = "{host}/hub"\n')
+               'memory_dir = "/m/{name}"\n[hub]\nname = "{host}/hub"\n')
     # [defaults] cannot loosen the master's options.
     assert cfg.hub_options() == ServerOptions(
         permission_mode="dontAsk", spawn="same-dir", capacity=4, chrome="off", name_template="{host}/hub",

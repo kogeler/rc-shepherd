@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0
+
+Each project's sessions can keep their auto memory in a folder of your choice, such as a synced one.
+
+- `[defaults].memory_dir`: the folder of each project's Claude Code auto memory, e.g. `"~/claude-memory/{name}"` (fields `{name}`, `{parent}`, `{host}`), created when missing; `""` (the default) leaves it where Claude Code keeps it. Claude Code gets it as `autoMemoryDirectory` in a settings file that rouseabout writes for each server before it starts, in its runtime folder (`settings/`), with the contents of `[defaults].settings` if set, since `claude remote-control` takes one settings file. The hub never gets one. `status` flags a server when either file changed since it started, and `run --dry-run` shows the file each server gets.
+
 ## 0.13.0
 
 rouseabout installs in one command and logs the hub in right away; the hub restarts the servers of started projects, so a change to the configuration applies from the phone; everything that starts processes is tested in throwaway containers.

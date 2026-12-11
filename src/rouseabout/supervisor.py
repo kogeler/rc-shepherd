@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import queue
@@ -34,6 +35,7 @@ from rouseabout.config import (
     UnsafeStateDir,
     load_config,
     private_dir,
+    write_private,
 )
 from rouseabout.discovery import UNTRUSTED, DiscoveryError, discover, encode_project_path, labels, last_activity
 from rouseabout.units import format_duration
@@ -50,6 +52,8 @@ LOGIN_ERROR = "not logged in to Claude: run `claude auth login`"
 REMOTE_RE = re.compile(r"Enable Remote Control\?")
 REMOTE_ERROR = "Remote Control is not enabled in your Claude configuration yet: run `rouseabout login`"
 SETTINGS_CHANGED = "its settings file changed after it started, so it starts no session until it is restarted"
+SERVER_SETTINGS = "settings"  # in the state folder: the settings files written for projects' servers (memory_dir)
+MEMORY_SETTING = "autoMemoryDirectory"  # where Claude Code keeps a project's auto memory
 # What a server waits for when only the person can help: the status it shows, and on_failure's {reason}.
 NEEDS = {"login": "login required", "remote": "Remote Control not enabled", "claude": "Claude Code not found"}
 PUMP_JOIN = 1.0  # seconds reap waits for the last output of an exited server
@@ -134,13 +138,45 @@ def server_name(path: Path, opts: ServerOptions) -> str:
     return opts.name_template.format(name=path.name, parent=path.parent.name, host=socket.gethostname())
 
 
-def build_command(claude_bin: str, path: Path, opts: ServerOptions) -> list[str]:
+def memory_dir(path: Path, opts: ServerOptions) -> Path | None:
+    """The folder of the project's auto memory, from memory_dir; None: where Claude Code keeps it."""
+    if not opts.memory_dir:
+        return None
+    return Path(opts.memory_dir.format(name=path.name, parent=path.parent.name, host=socket.gethostname()))
+
+
+def settings_file(state_file: Path, path: Path, opts: ServerOptions) -> str:
+    """The settings file the project's server gets ("": none): with memory_dir, the one rouseabout
+    writes for it in the state folder (`claude remote-control --settings` takes a file only)."""
+    if not opts.memory_dir:
+        return opts.settings
+    digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+    return str(state_file.parent / SERVER_SETTINGS / f"{digest}.json")
+
+
+def write_server_settings(target: Path, opts: ServerOptions, memory: Path) -> None:
+    """The settings file of a server with memory_dir: the settings file's (if any), with the memory
+    folder, which is created when missing. Only while that server is down: Claude Code reads it once."""
+    data = {}
+    if opts.settings:
+        data = json.loads(Path(opts.settings).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"{opts.settings} is not a JSON object")
+    data[MEMORY_SETTING] = str(memory)
+    memory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(target.parent, create=True)
+    write_private(target, json.dumps(data, indent=2))
+
+
+def build_command(claude_bin: str, path: Path, opts: ServerOptions, settings: str | None = None) -> list[str]:
+    """`settings`: the settings file it gets, when not opts.settings (see settings_file)."""
     name = server_name(path, opts)
     cmd = [claude_bin, "remote-control", "--spawn", opts.spawn, "--capacity", str(opts.capacity), "--name", name]
     if opts.permission_mode:
         cmd += ["--permission-mode", opts.permission_mode]
-    if opts.settings:
-        cmd += ["--settings", str(Path(opts.settings).expanduser())]
+    settings = opts.settings if settings is None else settings
+    if settings:
+        cmd += ["--settings", str(Path(settings).expanduser())]
     if opts.chrome:
         cmd.append("--chrome" if opts.chrome == "on" else "--no-chrome")
     if not opts.create_session:
@@ -148,15 +184,17 @@ def build_command(claude_bin: str, path: Path, opts: ServerOptions) -> list[str]
     return cmd + list(opts.extra_args)
 
 
-def settings_stamp(opts: ServerOptions) -> tuple | None:
-    """What tells one state of the server's settings file from another (None: no file)."""
-    if not opts.settings:
-        return None
-    try:
-        info = os.stat(Path(opts.settings).expanduser())
-    except OSError:
-        return None
-    return info.st_ino, info.st_size, info.st_mtime_ns
+def settings_stamp(files: tuple[str, ...]) -> tuple:
+    """What tells one state of a server's settings files from another (None for a missing one)."""
+    stamps = []
+    for name in files:
+        try:
+            info = os.stat(Path(name).expanduser())
+        except OSError:
+            stamps.append(None)
+        else:
+            stamps.append((info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(stamps)
 
 
 def notify(message: str, env: dict[str, str]) -> bool:
@@ -218,7 +256,9 @@ class Child:
     is_hub: bool = False
     label: str = ""
     server_id: str = ""  # SERVER_VAR of its current (or last) start: marks every process it starts
-    settings_stamp: tuple | None = None  # its settings file, as it was when the server started
+    # Its settings files when the server started: the one of [defaults] and the one written for it, if any
+    settings_files: tuple[str, ...] = ()
+    settings_stamp: tuple = ()
 
     @property
     def name(self) -> str:
@@ -351,8 +391,16 @@ class Supervisor:
         env.update({OWNER_VAR: self.owner, SERVER_VAR: child.server_id})
         if child.is_hub and not self.prepare_hub(child, env, claude.path):
             return
-        cmd = build_command(claude.path, child.path, child.options)
-        child.settings_stamp = settings_stamp(child.options)  # before the server reads the file
+        settings = settings_file(self.cfg.paths.state_file, child.path, child.options)
+        memory = memory_dir(child.path, child.options)  # never the hub's: its options have none
+        if memory is not None:
+            try:
+                write_server_settings(Path(settings), child.options, memory)
+            except (OSError, ValueError) as exc:
+                return self._cannot_start(child, f"cannot write its settings file: {exc}")
+        cmd = build_command(claude.path, child.path, child.options, settings)
+        child.settings_files = tuple(dict.fromkeys(f for f in (child.options.settings, settings) if f))
+        child.settings_stamp = settings_stamp(child.settings_files)  # before the server reads them
         try:
             child.proc = subprocess.Popen(
                 cmd, cwd=child.path, env=env,
@@ -361,11 +409,7 @@ class Supervisor:
             )
         except OSError as exc:
             child.proc = None
-            child.last_error = f"cannot start: {exc}"
-            child.last_error_at = self.wall()
-            self.log(child.last_error, child.name, "error")
-            self._schedule_retry(child, 0.0, None)
-            return
+            return self._cannot_start(child, str(exc))
         child.last_error = ""  # what went wrong before does not concern this start
         child.running_options = child.options
         child.started_at = self.clock()
@@ -379,6 +423,12 @@ class Supervisor:
         self.log(f"started (pid {child.proc.pid}): {shlex.join(cmd[1:])}", child.name)
         child.pump = threading.Thread(target=self._pump, args=(child, child.proc), daemon=True)
         child.pump.start()
+
+    def _cannot_start(self, child: Child, why: str) -> None:
+        child.last_error = f"cannot start: {why}"
+        child.last_error_at = self.wall()
+        self.log(child.last_error, child.name, "error")
+        self._schedule_retry(child, 0.0, None)
 
     def prepare_hub(self, child: Child, env: dict[str, str], claude: str) -> bool:
         """Everything the hub runs with: the MCP server, its folder, its own configuration and its
@@ -1190,8 +1240,7 @@ class Supervisor:
     def settings_changed(child: Child) -> bool:
         """True when a running server's settings file changed after it started: Claude Code reads it
         once, and then starts no session there until the server is restarted."""
-        options = child.running_options
-        return child.proc is not None and options is not None and settings_stamp(options) != child.settings_stamp
+        return child.proc is not None and settings_stamp(child.settings_files) != child.settings_stamp
 
     def refresh_idle(self, child: Child, marks, now: float, fresh: bool = False) -> float | None:
         """Since when (wall time) a running server's sessions are idle, None while they work; read

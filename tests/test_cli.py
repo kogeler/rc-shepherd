@@ -605,6 +605,19 @@ def test_started_projects_in_list_status_dry_run_and_completion(env, demand, cap
     assert run_cli(env, "completion", "--names")[1] == "hub\nweb\n"
 
 
+def test_dry_run_shows_the_settings_file_written_for_memory_dir(env, demand, config_file):
+    from rouseabout.activation import open_file, save_open
+    from rouseabout.config import default_state_file
+    from rouseabout.supervisor import settings_file
+    save_open(open_file(default_state_file(env)), {demand["web"]: 1.0})
+    config_file.write_text('[discovery]\nroots = ["~/projects"]\nmin_depth = 2\n[defaults]\nmemory_dir = "/m/{name}"\n')
+    cfg = cli.load_config(None, env)
+    web = run_cli(env, "run", "--dry-run")[1].splitlines()[1]
+    written = settings_file(cfg.paths.state_file, demand["web"], cfg.defaults)
+    assert written.startswith(f"{cfg.paths.state_file.parent}/settings/")
+    assert web.endswith(f"--settings {written}")
+
+
 def test_open_set_in_an_unsafe_folder(env, demand, tmp_path, capsys):
     from rouseabout.config import default_state_file
     folder = default_state_file(env).parent
