@@ -34,7 +34,7 @@ from rouseabout.config import (
     load_config,
     private_dir,
 )
-from rouseabout.discovery import DiscoveryError, discover, encode_project_path, labels, last_activity
+from rouseabout.discovery import UNTRUSTED, DiscoveryError, discover, encode_project_path, labels, last_activity
 from rouseabout.units import format_duration
 
 __all__ = ["AlreadyRunning", "Supervisor", "UnsafeStateDir", "request"]
@@ -1184,7 +1184,9 @@ class Supervisor:
 
 def projects_listing(candidates: list, serving: dict[Path, bool]) -> dict:
     """What list_projects returns. `serving`: the folders a running server serves, True for a
-    Remote Control started by hand."""
+    Remote Control started by hand. Of the folders that cannot be started, only the ones the
+    user can do something about are named (the untrusted ones): the rest (folders that are gone,
+    that the configuration leaves out, the home folder) is not for a chat (`rouseabout list`)."""
     projects, blocked = [], []
     for c in candidates:
         if c.eligible:
@@ -1192,10 +1194,9 @@ def projects_listing(candidates: list, serving: dict[Path, bool]) -> dict:
             if serving.get(c.path):
                 entry["started_by_hand"] = True
             projects.append(entry)
-        else:
-            fix = f"ask the user to run `rouseabout trust {shlex.quote(str(c.path))}` in a terminal" \
-                if c.reason.startswith("untrusted") else c.reason
-            blocked.append({"name": c.label, "path": str(c.path), "reason": fix})
+        elif c.reason.startswith(UNTRUSTED):
+            blocked.append({"name": c.label, "path": str(c.path), "reason": "not trusted yet: ask the user to run "
+                            f"`rouseabout trust {shlex.quote(str(c.path))}` in a terminal on this machine"})
     return {"projects": projects, "cannot_start": blocked}
 
 

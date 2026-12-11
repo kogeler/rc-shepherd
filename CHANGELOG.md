@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.0
+
+- `list_projects` names, besides the projects, only the folders that are not trusted yet: folders that are gone, left out by the configuration or the home folder no longer reach the hub (`rouseabout list` shows them).
+- The hub's instructions: it always runs and cannot stop itself or rouseabout, never offers to stop a project (started ones close by themselves once idle), says whose server it means, and says nothing about the disk beyond what its tools return.
+
 ## 0.10.0
 
 rouseabout is on PyPI and in the MCP Registry, and gives its four tools to the MCP clients of the machine.

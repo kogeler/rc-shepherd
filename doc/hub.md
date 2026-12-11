@@ -8,12 +8,14 @@ Four tools of an MCP server that the supervisor runs on `127.0.0.1`:
 
 | Tool | What it does |
 | --- | --- |
-| `list_projects` | The projects that can be started, the running ones (also one served by a Remote Control started by hand), and the ones that cannot be started, with the reason (an untrusted one says to run `rouseabout trust <path>`) |
+| `list_projects` | The projects that can be started, the running ones (also one served by a Remote Control started by hand), and the ones that are not trusted yet, which say to run `rouseabout trust <path>`. Folders that are gone or that the configuration leaves out are not named (`rouseabout list` shows them) |
 | `start_session` | Starts a project's server, named as in `list_projects` (`api`, `work/api`) or by path, waits until it is up and returns the environment name to pick in the app (the name the server runs with); a server whose settings file changed since it started is reported, not "ready" |
 | `list_sessions` | The running servers: environment name, state, memory, idle time, when a started one closes, and the Claude Code version each one runs (an older one until it restarts after an update) |
 | `stop_session` | Stops a started project; refused while its sessions work, unless `force`. A server started by hand is left running: the project is only forgotten |
 
 The hub can only name a project that discovery lists: never an arbitrary folder. The supervisor checks every request against discovery itself, and refuses to stop the hub.
+
+The hub always runs: no tool stops it or rouseabout, and its instructions tell it so. It stops the server of a project only when asked (a started project closes by itself once idle), and says whose server it means.
 
 ## How it is locked down
 

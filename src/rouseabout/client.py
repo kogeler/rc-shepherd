@@ -32,17 +32,19 @@ INSTRUCTIONS = """\
 rouseabout runs the Claude Code Remote Control servers of the projects on this machine.
 
 - `list_projects`: the projects that can be started (`available`), the ones already
-  running (`open`), and the ones that cannot be started, with the reason.
+  running (`open`), and the ones that are not trusted yet.
 - `start_session` with a project name from that list (`api`, or `work/api` when two
   projects share a name): starts its server. The user then picks the returned
   environment in the Claude app and starts a session there.
 - `list_sessions`: the running servers, their memory, how long they have been idle and
   when a started one closes by itself.
-- `stop_session`: stops a started project. Ask before using `force`: it interrupts work
-  in progress.
+- `stop_session`: stops the server of one started project, when the user asks for it
+  (it closes by itself once idle). Ask before using `force`: it interrupts work in
+  progress.
 
 When a project is not trusted, only the user can fix it, in a terminal:
-`rouseabout trust <path>`.
+`rouseabout trust <path>`. A folder the tools do not list is not a project: rouseabout's
+configuration (`roots`, `depth`) decides.
 """
 
 
