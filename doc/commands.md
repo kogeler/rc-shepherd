@@ -10,6 +10,7 @@
 | `open <name\|path> [--no-wait] [--timeout S]` | Starts a project's server, as the hub's `start_session` does, and waits (30 s by default) until the supervisor has handled the request and the server has been up for a few seconds; prints the environment name to pick in the app (the one the server runs with) |
 | `close <name\|path> [--force]` | Stops a started project; refused while its sessions work, unless `--force`. A server you started by hand there keeps running: the project is only forgotten |
 | `restart <name\|path>`, `restart --all` | Restarts servers (`restart hub` for the hub, `--all` for every server, the hub included). Work in progress in their sessions is interrupted. A server started by hand is not restarted |
+| `mcp` | Serves the hub's four tools over stdio to an MCP client of the machine (`claude mcp add rouseabout -- rouseabout mcp`), through the running supervisor. See [The hub](hub.md#the-same-tools-for-mcp-clients-on-the-machine) |
 | `trust <path>` | Runs `claude` in the folder so that you can accept its trust prompt, then quit with `/exit`, with the Claude configuration discovery reads. Needs a terminal; never writes `~/.claude.json` |
 
 A project is named by the shortest end of its path that no other project (nor the hub) shares (`api`, or `work/api` when there are two), or by its path (`./api`, `~/projects/api`, `/…`). A name means the same from any folder; an ambiguous name is an error.

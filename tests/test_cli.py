@@ -5,11 +5,12 @@ import json
 import os
 import runpy
 import signal
+import subprocess
 import sys
 
 import pytest
 
-from rouseabout import __version__, cli, service
+from rouseabout import __version__, cli, client, hub, mcp, service
 from rouseabout.supervisor import restart_dir
 
 
@@ -47,6 +48,7 @@ def live_supervisor(monkeypatch):
             return None
 
     monkeypatch.setattr(cli, "supervisor_pid", holder)
+    monkeypatch.setattr(client, "supervisor_pid", holder)
     return pids
 
 
@@ -431,8 +433,8 @@ def call(cmd, env, *argv, act=lambda s: None):
 
 
 def test_open_needs_a_supervisor(env, demand, kills):
-    assert call(cli.cmd_open, env, "open", "web")[1] == f"error: {cli.NOT_RUNNING}"
-    assert call(cli.cmd_close, env, "close", "web")[1] == f"error: {cli.NOT_RUNNING}"
+    assert call(cli.cmd_open, env, "open", "web")[1] == f"error: {client.NOT_RUNNING}"
+    assert call(cli.cmd_close, env, "close", "web")[1] == f"error: {client.NOT_RUNNING}"
     assert kills == []
 
 
@@ -457,8 +459,8 @@ def test_open_no_wait(env, demand, kills):
 def test_open_waits_until_the_server_is_up(env, demand, kills):
     def act(sup):  # the supervisor handles the request and starts the server, which then stays up
         handled = [sup.request()["id"]]
-        if sup.calls == 1:  # handled, not listed yet
-            demand_state(env, [], handled=handled)
+        if sup.calls == 1:  # not handled yet: its state says nothing of the request
+            demand_state(env, [])
         elif sup.calls == 2:
             demand_state(env, [project(demand["web"], "web", status="pending", since=None)], handled=handled)
         else:
@@ -468,6 +470,11 @@ def test_open_waits_until_the_server_is_up(env, demand, kills):
     demand_state(env, [])
     code, text, sup = call(cli.cmd_open, env, "open", "web", act=act)
     assert (code, text, sup.calls) == (0, 'opened web as "work/web": pick it in the Claude app\n', 3)
+    # Handled, and gone since (closed to make room, or by someone else): not waited for.
+    demand_state(env, [])
+    code, text, sup = call(cli.cmd_open, env, "open", "web",
+                           act=lambda sup: demand_state(env, [], handled=[sup.request()["id"]]))
+    assert (code, text, sup.calls) == (1, "error: cannot open web: closed before it was up", 1)
 
 
 def test_open_already_open(env, demand, kills):
@@ -494,7 +501,7 @@ def test_open_of_a_project_served_by_hand_or_with_changed_settings(env, demand, 
     demand_state(env, [stale])
     code, text, _ = call(cli.cmd_open, env, "open", "web",
                          act=lambda sup: demand_state(env, [stale], handled=[sup.request()["id"]]))
-    assert (code, text) == (1, f"error: cannot open web: {cli.SETTINGS_CHANGED}: rouseabout restart web")
+    assert (code, text) == (1, f"error: cannot open web: {client.SETTINGS_CHANGED}: rouseabout restart web")
 
 
 def test_open_rejected_failed_or_timed_out(env, demand, kills):
@@ -604,6 +611,261 @@ def test_open_set_in_an_unsafe_folder(env, demand, tmp_path, capsys):
     folder.parent.mkdir(parents=True)
     folder.symlink_to(tmp_path)
     assert run_cli(env, "list")[0] == 1 and "not a folder owned by you" in capsys.readouterr().err
+
+
+# -- rouseabout mcp: the hub's tools over stdio ----------------------------------------
+def local(env, act=lambda s: None):
+    sup = Supervising(env, act)
+    return client.LocalTools(lambda: cli.load_config(None, env), clock=sup.clock, sleep=sup.sleep,
+                             wall=sup.clock), sup
+
+
+def use(tools, name, **arguments):
+    tool = {t.name: t for t in tools.tools()}[name]
+    try:
+        return tool.run(tool.check(arguments))
+    except mcp.ToolError as exc:
+        return f"error: {exc}"
+
+
+def test_the_same_tools_as_the_hub(env):
+    from rouseabout import hub
+    hub_tools = hub.HubTools(sup=None).tools()
+    assert [t.name for t in hub_tools] == list(hub.TOOL_NAMES)
+    assert [t.describe() for t in local(env)[0].tools()] == [t.describe() for t in hub_tools]
+
+
+def test_local_list_projects(env, demand, kills):
+    tools, _ = local(env)
+    listing = use(tools, "list_projects")
+    assert listing["supervisor"] == f"{client.NOT_RUNNING}: no project can be started now"
+    assert [(p["name"], p["running"]) for p in listing["projects"]] == [
+        ("personal/api", False), ("work/api", False), ("web", False)]
+    assert listing["cannot_start"][0]["reason"].startswith("ask the user to run `rouseabout trust ")
+    demand_state(env, [HUB, project(demand["api"], "work/api"), project(demand["api2"], "personal/api", pid=None),
+                       project(demand["web"], "web", status="served manually", pid=99, since=None)])
+    listing = use(tools, "list_projects")
+    assert "supervisor" not in listing
+    assert listing["projects"] == [
+        {"name": "personal/api", "path": str(demand["api2"]), "state": "available", "running": False},
+        {"name": "work/api", "path": str(demand["api"]), "state": "available", "running": True},
+        {"name": "web", "path": str(demand["web"]), "state": "available", "running": True, "started_by_hand": True}]
+    assert kills == []
+
+
+def test_local_tools_read_the_configuration_at_every_call(env, demand, config_file, kills):
+    """An MCP server runs for days: what it lists follows the configuration file."""
+    tools, _ = local(env)
+    assert len(use(tools, "list_projects")["projects"]) == 3
+    config_file.write_text('[discovery]\nroots = ["~/projects/personal"]\ndepth = 1\n')
+    assert [p["name"] for p in use(tools, "list_projects")["projects"]] == ["api"]
+    config_file.write_text("[discovery]\nroots = 5\n")
+    for name, arguments in (("list_projects", {}), ("list_sessions", {}), ("start_session", {"project": "api"}),
+                            ("stop_session", {"project": "api"})):
+        assert use(tools, name, **arguments).startswith("error: invalid configuration: discovery.roots")
+    assert kills == []
+
+
+def test_local_start_session(env, demand, kills):
+    assert use(local(env)[0], "start_session", project="web") == f"error: {client.NOT_RUNNING}"
+    demand_state(env, [])
+    assert use(local(env)[0], "start_session", project="nope") == "error: unknown project: nope (see `rouseabout list`)"
+
+    def up(sup):
+        demand_state(env, [project(demand["web"], "web", since=sup.now - 5, environment="work/web")],
+                     handled=[sup.request()["id"]])
+
+    tools, sup = local(env, up)
+    assert use(tools, "start_session", project="~/projects/work/web") == {  # a path: from the home folder
+        "project": "web", "environment": "work/web", "already_open": False, "status": "running",
+        "next": "pick this environment in the Claude app and start a session there"}
+    assert sup.calls == 1 and kills == [(4242, signal.SIGUSR1)]
+    from rouseabout.activation import open_file, save_open
+    from rouseabout.config import default_state_file
+    save_open(open_file(default_state_file(env)), {demand["web"]: 1.0})
+    tools, _ = local(env, up)  # started already; a relative path is taken from the home folder
+    again = use(tools, "start_session", project="./projects/work/web")
+    assert (again["project"], again["already_open"], again["status"]) == ("web", True, "running")
+    open_file(default_state_file(env)).unlink()
+    manual = project(demand["web"], "web", status="served manually", pid=99, since=None, environment=None)
+    demand_state(env, [manual])
+    tools, _ = local(env, lambda sup: demand_state(env, [manual], handled=[sup.request()["id"]]))
+    assert use(tools, "start_session", project="web")["environment"] is None
+    stale = project(demand["web"], "web", since=1.0, settings_changed=True)
+    tools, _ = local(env, lambda sup: demand_state(env, [stale], handled=[sup.request()["id"]]))
+    assert use(tools, "start_session", project="web") == (
+        f"error: cannot open web: {client.SETTINGS_CHANGED}: stop it with force, then start it again")
+
+    def pending(sup):
+        demand_state(env, [project(demand["web"], "web", status="pending", since=None, environment="work/web")],
+                     handled=[sup.request()["id"]])
+
+    tools, sup = local(env, pending)
+    assert use(tools, "start_session", project="web") == {
+        "project": "web", "environment": "work/web", "status": "starting",
+        "next": "not up yet: check list_sessions in a moment"}
+    assert sup.now - 1000.0 >= 30.0
+    demand_state(env, [])
+    tools, _ = local(env)  # never handled: its state says nothing of it
+    assert use(tools, "start_session", project="web")["environment"] is None
+
+
+def test_local_list_and_stop_sessions(env, demand, kills):
+    web = project(demand["web"], "web", opened_at=5.0, since=900.0, idle_since=940.0, memory=300 * 2**20,
+                  environment="work/web")
+    demand_state(env, [HUB, web], idle_stop=3600, claude={"path": "/x/claude", "version": "2.1.341"})
+    tools, _ = local(env)
+    listing = use(tools, "list_sessions")
+    assert listing["claude"] == {"path": "/x/claude", "version": "2.1.341"}
+    assert [s["state"] for s in listing["sessions"]] == ["hub", "open"]
+    assert listing["sessions"][1] == {
+        "name": "web", "path": str(demand["web"]), "state": "open", "environment": "work/web", "status": "running",
+        "pid": 7, "up_seconds": 100, "memory_mib": 300, "idle_seconds": 60, "working": False,
+        "claude_version": None, "outdated": False, "closes_in_seconds": 3540}
+    assert use(tools, "stop_session", project="hub") == "error: hub: the hub is never closed"
+    assert use(tools, "stop_session", project="nope") == "error: unknown project: nope (see list_sessions)"
+    tools, sup = local(env, lambda s: demand_state(env, [HUB, web], handled=[s.request()["id"]]))
+    assert use(tools, "stop_session", project="web") == (
+        "error: web is still stopping: check list_sessions in a moment")
+    assert sup.now - 1000.0 >= cli.load_config(None, env).supervisor.stop_timeout + 30
+    from rouseabout.config import default_state_file
+    for request in restart_dir(default_state_file(env)).iterdir():
+        request.unlink()
+    tools, _ = local(env, lambda s: demand_state(env, [HUB], handled=[s.request()["id"]]))
+    assert use(tools, "stop_session", project="./projects/work/web", force=True) == {  # from the home folder
+        "project": "./projects/work/web", "status": "stopped"}
+    sent = queued_with_ids(default_state_file(env))[0]
+    assert (sent["action"], sent["path"], sent["force"]) == ("close", str(demand["web"]), True)
+    for request in restart_dir(default_state_file(env)).iterdir():
+        request.unlink()
+    manual = project(demand["web"], "web", status="served manually", pid=99, since=None, opened_at=5.0)
+    demand_state(env, [HUB, manual])
+    tools, _ = local(env, lambda s: demand_state(env, [HUB], handled=[s.request()["id"]]))
+    assert use(tools, "stop_session", project="web") == {
+        "project": "web", "status": "closed", "note": "its server was started by hand (pid 99) and keeps running"}
+    assert queued(default_state_file(env))[0]["force"] is False
+    demand_state(env, [HUB, web])
+    tools, _ = local(env, lambda s: demand_state(env, [HUB, web], rejected=[{"id": s.request()["id"],
+                                                                              "reason": "its sessions are working"}]))
+    assert use(tools, "stop_session", project="web") == "error: cannot close web: its sessions are working"
+
+
+def messages_bytes(messages):
+    return b"".join(json.dumps(m).encode() + b"\n" for m in messages)
+
+
+def test_mcp_command(env, demand, monkeypatch, capsys):
+    import types
+    messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_projects"}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_sessions"}}]
+    stdin = types.SimpleNamespace(buffer=io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages)),
+                                  isatty=lambda: True)
+    stdout = types.SimpleNamespace(buffer=io.BytesIO())
+    monkeypatch.setattr(cli.sys, "stdin", stdin)
+    monkeypatch.setattr(cli.sys, "stdout", stdout)
+
+    def bug(self, cfg, arguments):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(client.LocalTools, "sessions", bug)
+    assert run_cli(env, "mcp") == (0, "")
+    answers = [json.loads(line) for line in stdout.buffer.getvalue().splitlines()]
+    assert answers[0]["result"]["instructions"] == client.INSTRUCTIONS
+    assert [t["name"] for t in answers[1]["result"]["tools"]] == list(hub.TOOL_NAMES)
+    assert answers[2]["result"]["isError"] is False
+    assert answers[3]["error"] == {"code": -32603, "message": "internal error"}
+    hint, failure = capsys.readouterr().err.splitlines()
+    assert hint.startswith("rouseabout mcp: this is an MCP server on stdio, to be started by an MCP client")
+    assert failure == "rouseabout mcp: MCP request failed: RuntimeError('bug')"
+
+
+def test_mcp_command_with_a_broken_configuration_and_ctrl_c(env, demand, config_file, capsys):
+    """It starts all the same, and its tools say what is wrong; Ctrl+C ends it quietly."""
+    config_file.write_text("[discovery]\nroots = 5\n")
+    call_tool = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_projects"}}
+    stdin, stdout = io.BytesIO(messages_bytes([call_tool])), io.BytesIO()
+    real = cli.cmd_mcp
+    cli.COMMANDS["mcp"] = lambda cfg, args, env, out: real(cfg, args, env, out, stdin=stdin, stdout=stdout)
+    try:
+        assert run_cli(env, "mcp") == (0, "")
+    finally:
+        cli.COMMANDS["mcp"] = real
+    result = json.loads(stdout.getvalue())["result"]
+    assert result["isError"] and "invalid configuration: discovery.roots" in result["content"][0]["text"]
+    assert capsys.readouterr().err.startswith("invalid configuration: discovery.roots")  # said once at the start
+
+    class Interrupted:
+        def readline(self, size):
+            raise KeyboardInterrupt
+
+    args = cli.build_parser().parse_args(["mcp"])
+    args.config, args.config_explicit = None, False
+    assert cli.cmd_mcp(None, args, env, None, stdin=Interrupted(), stdout=io.BytesIO()) == 130
+
+    class Gone(io.BytesIO):
+        def write(self, data):
+            raise BrokenPipeError
+
+    ping = messages_bytes([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    assert cli.cmd_mcp(None, args, env, None, stdin=io.BytesIO(ping), stdout=Gone()) == 0
+    assert capsys.readouterr().err == ""  # given its streams: nothing is asked of the terminal
+
+
+def test_mcp_command_when_the_client_is_gone(env, monkeypatch, capfd):
+    """An answer that cannot be written ends it quietly: nothing is flushed again when Python exits."""
+    import types
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    stdout = types.SimpleNamespace(buffer=os.fdopen(write_end, "wb"), fileno=lambda: write_end)
+    stdin = types.SimpleNamespace(buffer=io.BytesIO(messages_bytes([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])),
+                                  isatty=lambda: False)
+    monkeypatch.setattr(cli.sys, "stdin", stdin)
+    monkeypatch.setattr(cli.sys, "stdout", stdout)
+    try:
+        assert run_cli(env, "mcp") == (0, "")
+        assert os.readlink(f"/proc/self/fd/{write_end}") == os.devnull
+    finally:
+        stdout.buffer.close()
+    monkeypatch.setattr(cli.sys, "stdout", None)  # started without one
+    assert run_cli(env, "mcp")[0] == 1
+    assert "mcp needs its standard input and output" in capfd.readouterr().err
+
+
+def test_mcp_command_answers_while_its_input_stays_open(env, demand):
+    """A client writes a request and waits for its answer before it writes the next."""
+    import select
+    server = subprocess.Popen([sys.executable, "-P", "-m", "rouseabout", "mcp"], env={**os.environ, **env},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for request_id, method in ((1, "initialize"), (2, "ping"), (3, "tools/list")):
+            server.stdin.write(messages_bytes([{"jsonrpc": "2.0", "id": request_id, "method": method}]))
+            server.stdin.flush()
+            assert select.select([server.stdout], [], [], 30)[0], f"no answer to {method}"
+            assert json.loads(server.stdout.readline())["id"] == request_id
+        server.stdin.close()
+        assert server.wait(30) == 0 and server.stderr.read() == b""
+    finally:
+        server.kill()
+        server.wait()
+        server.stdout.close()
+        server.stderr.close()
+
+
+def test_mcp_command_in_a_process(env, demand):
+    """Nothing but MCP messages on its standard output."""
+    messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "start_session", "arguments": {"project": "web"}}}]
+    done = subprocess.run([sys.executable, "-P", "-m", "rouseabout", "mcp"], env={**os.environ, **env},
+                          input=b"".join(json.dumps(m).encode() + b"\n" for m in messages),
+                          capture_output=True, timeout=60, check=True)
+    answers = [json.loads(line) for line in done.stdout.splitlines()]
+    assert [a["id"] for a in answers] == [1, 2] and done.stderr == b""
+    assert answers[1]["result"]["isError"] is True
+    assert json.loads(answers[1]["result"]["content"][0]["text"]) == {"error": client.NOT_RUNNING}
 
 
 # -- trust and hub init ------------------------------------------------------------

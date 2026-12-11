@@ -12,7 +12,8 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 | --- | --- |
 | `src/rouseabout/supervisor.py` | The loop: servers' lifecycle, requests, idle and update checks, process tracking, the MCP tools' implementation, the state file |
 | `src/rouseabout/hub.py` | The hub: its folder, settings, tool probe and hardening, login check, enabling Remote Control, the `HubTools` MCP adapter |
-| `src/rouseabout/mcp.py` | The MCP server (streamable HTTP, JSON responses, token, Host/Origin checks) |
+| `src/rouseabout/mcp.py` | The MCP server: streamable HTTP for the hub (JSON responses, token, Host/Origin checks), stdio for `rouseabout mcp` |
+| `src/rouseabout/client.py` | The supervisor's clients (the CLI, `rouseabout mcp`): state file, requests, the four tools over stdio (`LocalTools`) |
 | `src/rouseabout/discovery.py` | Which folders are projects, their states and labels |
 | `src/rouseabout/activation.py` | The open set (`open.json`) and name resolution |
 | `src/rouseabout/locate.py` | Finding the `claude` executable and noticing its updates |
@@ -22,7 +23,7 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 | `src/rouseabout/service.py`, `doctor.py` | The systemd unit and the checks |
 | `src/rouseabout/config.example.toml` | The commented configuration reference (`config init`) |
 | `install.sh` | POSIX sh installer from a checkout |
-| `scripts/` | Release metadata, standalone build and its smoke test |
+| `scripts/` | Release metadata (version checks, release notes, the MCP Registry entry), the standalone build and its smoke test, the smoke test of the PyPI package |
 | `tests/` | pytest; `conftest.py` holds the fake `claude` |
 | `doc/` | User and developer documentation; `doc/assets/` the README images and their sources |
 | `.github/workflows/` | CI (`ci.yml`) and releases (`release.yml`) |
@@ -45,16 +46,17 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 - **License header**: every file that can hold a comment starts with `# Copyright (c) 2026 kogeler` and `# SPDX-License-Identifier: MIT` (after a shebang; one `<!-- … -->` line in HTML/SVG). Not in Markdown, `LICENSE`, `.version` or generated `requirements/*.txt`.
 - **Commits and pull requests** carry no AI attribution lines (no `Co-Authored-By`, no "Generated with").
 - **Version and changelog**: the version lives in `.version` only; a raised version needs its `## X.Y.Z` section in `CHANGELOG.md`. See [Releases](doc/development.md#releases).
-- **Docs**: when behaviour changes, update the matching page in `doc/` and `config.example.toml`. Keep the README short: it links to `doc/`.
+- **Docs**: when behaviour changes, update the matching page in `doc/` and `config.example.toml`. Keep the README short: it links to `doc/`. The README is also the PyPI page: its links stay absolute, and it keeps its `mcp-name:` line, which the MCP Registry looks for (`tests/test_package.py`).
+- **Packages**: the sdist holds only what `[tool.hatch.build.targets.sdist] only-include` lists. PyPI and the MCP Registry are published by the release workflow alone (trusted publishing, GitHub OIDC): no token is stored anywhere.
 
 ## Invariants that must hold
 
 Security and reliability rest on these; do not weaken them, and add tests when you touch them.
 
-1. **The hub stays locked down** ([doc/hub.md](doc/hub.md#how-it-is-locked-down)): its own `CLAUDE_CONFIG_DIR`, a read-only folder holding exactly its two files (anything else removed at every start, never through a symbolic link), `dontAsk`, a settings file outside its folder that denies every tool the probe reports except `Read`, `EndConversation` and the MCP tools (`hub.harden`), and the hub does not start if any other tool remains, if one of its MCP tools is missing, or if Claude Code changed on disk during the probes. A Remote Control started by hand in its folder is never adopted as the hub. A new MCP tool goes into `hub.TOOL_NAMES` and must never take an arbitrary path: resolve names against discovery.
-2. **The MCP server** binds `127.0.0.1` only, requires the per-start token, refuses foreign `Host`/`Origin` (closing the connection), and bounds connections in time and number. The token and URL go to the hub's server and its probes alone (`Supervisor.plain_env` strips `HUB_ENV`, systemd's notification socket included, from everything else the supervisor runs: servers, `claude` checks, `on_failure`; the configuration refuses them in `[defaults].env`).
+1. **The hub stays locked down** ([doc/hub.md](doc/hub.md#how-it-is-locked-down)): its own `CLAUDE_CONFIG_DIR`, a read-only folder holding exactly its two files (anything else removed at every start, never through a symbolic link), `dontAsk`, a settings file outside its folder that denies every tool the probe reports except `Read`, `EndConversation` and the MCP tools (`hub.harden`), and the hub does not start if any other tool remains, if one of its MCP tools is missing, or if Claude Code changed on disk during the probes. A Remote Control started by hand in its folder is never adopted as the hub. A new MCP tool goes into `hub.TOOL_NAMES` and `hub.tools` (one definition for the hub and for `rouseabout mcp`) and must never take an arbitrary path: resolve names against discovery.
+2. **The MCP server** binds `127.0.0.1` only, requires the per-start token, refuses foreign `Host`/`Origin` (closing the connection), and bounds connections in time and number. The token and URL go to the hub's server and its probes alone (`Supervisor.plain_env` strips `HUB_ENV`, systemd's notification socket included, from everything else the supervisor runs: servers, `claude` checks, `on_failure`; the configuration refuses them in `[defaults].env`). `rouseabout mcp` (the same tools over stdio, for the person's own MCP clients) never gets them either: it is a client of the supervisor like the CLI (`client.py`: state file and requests), with the rights of whoever runs it.
 3. **Never write the person's `~/.claude.json`.** Trust is their manual act (`trust`); rouseabout writes trust only into the hub's own configuration.
-4. **Every request is checked against discovery** in the supervisor, and a project's server is (re)started only after a fresh discovery; nothing from the CLI or MCP is trusted alone. A request file is acted on only for an explicit action with well-typed fields.
+4. **Every request is checked against discovery** in the supervisor, and a project's server is (re)started only after a fresh discovery; nothing from the CLI or MCP (the hub's server, or `rouseabout mcp`) is trusted alone. A request file is acted on only for an explicit action with well-typed fields.
 5. **Process tracking** ([doc/how-it-works.md](doc/how-it-works.md#nothing-escapes-it)): servers start with `start_new_session=True` and two marks in their environment, `ROUSEABOUT_OWNER` (the state folder) and `ROUSEABOUT_SERVER` (an id per start); a stray is a process of the same state folder whose server id belongs to no running server, wherever it is in the process tree (Claude Code runs each command in a process session of its own). Signals go only to a server's own process group or to marked processes; a stray's owner and server id are re-checked before SIGKILL. One supervisor per state folder (lock); the CLI signals only the pid holding that lock (`procscan.lock_holder`).
 6. **Threads and signals**: all supervisor state changes happen in the loop thread. The MCP thread runs work through `Supervisor.submit`. Signal handlers only set flags (no locks): the loop is woken through the pipe given to `signal.set_wakeup_fd`.
 7. **Claude Code** is run by the absolute path from `locate` (never a bare `claude`), and identified by file, inode, size and time, not by path alone.

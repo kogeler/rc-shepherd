@@ -184,8 +184,21 @@ def default_data_dir(env: dict[str, str]) -> Path:
     return Path(base) / "rouseabout"
 
 
-def default_state_file(env: dict[str, str]) -> Path:
+RUN_USER = Path("/run/user")  # systemd keeps each user's runtime folder there, as <uid>
+
+
+def default_state_file(env: dict[str, str], run_user: Path = RUN_USER) -> Path:
     runtime = env.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        # Not every program passes the variable on (MCP clients start their servers with a handful
+        # of variables): systemd's folder for this user is where the service keeps its state.
+        own = run_user / str(os.getuid())
+        try:
+            st = os.lstat(own)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+            runtime = str(own)
     if runtime:
         return Path(runtime) / "rouseabout" / "state.json"
     # One level only under /tmp: a parent folder owned by someone else could swap ours.

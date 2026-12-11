@@ -12,6 +12,7 @@ The CLI talks to it through the runtime folder (`$XDG_RUNTIME_DIR/rouseabout`): 
 
 - `open` and `close` wait until the supervisor has handled their request (`state.json` lists the latest ids), then for its outcome: nothing they show comes from before the request.
 - A request nobody handled within 5 minutes (the supervisor was down) is dropped; an unknown or malformed one is ignored, never taken for a restart.
+- `rouseabout mcp` (the hub's tools over stdio, for the MCP clients of the machine) works the same way: it is a client of the supervisor like the CLI, not of the hub's MCP server.
 
 ## Discovery
 
@@ -62,12 +63,12 @@ A server is idle when nothing its sessions started still runs, and nothing chang
 
 | File | What |
 | --- | --- |
-| `$XDG_RUNTIME_DIR/rouseabout/state.json` | What `status` shows; written every second, removed at a clean stop |
+| `$XDG_RUNTIME_DIR/rouseabout/state.json` | What `status` and `rouseabout mcp` show (each server's idle time as read every 30 seconds); written every second, removed at a clean stop |
 | `$XDG_RUNTIME_DIR/rouseabout/open.json` | The started projects and when each was last asked for |
 | `$XDG_RUNTIME_DIR/rouseabout/hub-settings.json` | The hub's settings (its tools), written before each start of the hub |
-| `$XDG_RUNTIME_DIR/rouseabout/requests/` | Requests from the CLI |
+| `$XDG_RUNTIME_DIR/rouseabout/requests/` | Requests from the CLI and `rouseabout mcp` |
 | `$XDG_RUNTIME_DIR/rouseabout/supervisor.lock` | One supervisor at a time; the CLI checks who holds it |
 | `~/.local/state/rouseabout/` | The hub's folder, its Claude configuration and login, the setup folder |
 | `~/.local/state/rouseabout/hub.lock` | Who may write the hub's files now: the supervisor while it prepares or runs the hub, `login` while it sets it up |
 
-Without `XDG_RUNTIME_DIR`, the runtime folder is `/tmp/rouseabout-<uid>`. It must be a folder owned by you; rouseabout closes it to other users.
+Without `XDG_RUNTIME_DIR` (an MCP client may start `rouseabout mcp` without it), the runtime folder is looked for in systemd's folder of your user, `/run/user/<uid>`, where the service keeps it; without that one either, it is `/tmp/rouseabout-<uid>`. It must be a folder owned by you; rouseabout closes it to other users.

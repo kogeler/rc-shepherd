@@ -33,6 +33,7 @@ rouseabout service logs -f # what the supervisor and Claude Code print
 | `a supervisor still runs (pid N)` from `uninstall --purge` | Nothing was removed: stop it (`systemctl --user stop rouseabout`, or the `rouseabout run` you started), then run it again |
 | `invalid configuration: … not found` | The file given with `--config` does not exist: check its path (a relative one is read from the current folder) |
 | `cannot start the hub's MCP server on 127.0.0.1:PORT` | Another program uses `[hub] port`: free it, or set `port = 0` (any free port) and restart the service |
+| `rouseabout mcp` answers `supervisor not running` while the service runs | The MCP client started it as another user, or with an `XDG_RUNTIME_DIR` that is not the service's (unset is fine: `/run/user/<uid>` is then used). Compare `rouseabout status` in a terminal |
 | `status`: `settings file changed` | Claude Code starts no new session on that server until it restarts: `rouseabout reload --apply` |
 | A started project never closes | Something its sessions started still runs (a dev server, `tmux`…): it counts as work. Stop it, or `rouseabout close --force` |
 

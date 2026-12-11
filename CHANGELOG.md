@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.0
+
+rouseabout is on PyPI and in the MCP Registry, and gives its four tools to the MCP clients of the machine.
+
+- `rouseabout mcp`: the hub's four tools (`list_projects`, `start_session`, `list_sessions`, `stop_session`) over stdio, for the MCP clients you run on the machine (`claude mcp add rouseabout -- rouseabout mcp`). It works as `open` and `close` do, through the running supervisor's state file and requests, with your rights: it never gets the token of the hub's MCP server, and the supervisor checks its requests against discovery.
+- PyPI: `uv tool install rouseabout` (or `pipx install rouseabout`), then `rouseabout service install`. Each release also carries the wheel and the sdist, listed in `SHA256SUMS.txt`, and PyPI holds their provenance attestations.
+- The MCP Registry lists `io.github.kogeler/rouseabout`; MCP clients run it as `uvx rouseabout mcp`.
+- `service install` refuses to write a unit that runs rouseabout from a cache (`uvx`, also with its cache put elsewhere, `pipx run`): the service would stop starting once the cache is cleaned.
+- The state file says since when each server is idle (read every 30 seconds); `list_sessions` over stdio answers from it.
+- `open` and `start_session` say at once that a project was closed before it was up (to make room under `max_servers`, or by someone else) instead of waiting for it. A server started by hand that stopped is no longer shown as served by hand while rouseabout cannot start its own yet.
+- The MCP server answers batches of messages (the 2025-03-26 revision has them) and refuses input that is not JSON (`NaN`, nesting too deep) without failing.
+- Without `XDG_RUNTIME_DIR` (MCP clients pass their servers few variables), the commands look for the supervisor's state in systemd's folder of your user, `/run/user/<uid>`, before `/tmp/rouseabout-<uid>`.
+- Releases publish the GitHub release first (checked as a draft before it goes public), then its wheel and sdist on PyPI (trusted publishing, no stored token), then the MCP Registry entry (GitHub OIDC). Every push to `main` does what is still missing of these, each once: a step that failed is completed by re-running its job or by the next push. CI builds and smoke-tests the wheel and the sdist, and validates the registry entry; the standalone smoke test also drives `rouseabout mcp`.
+
 ## 0.9.0
 
 rouseabout runs one Remote Control server all the time, the hub, and starts the projects' servers only on request.

@@ -115,6 +115,26 @@ def own_command(python: str = sys.executable, frozen: bool = getattr(sys, "froze
     return [python, "-P", "-m", "rouseabout"]
 
 
+_UV_BUCKET = re.compile(r"(archive|environments)-v\d+")  # where uv's cache keeps the environments it runs
+
+
+def cache_folder(program: str, env: dict[str, str]) -> Path | None:
+    """The cache folder holding `program`, or None. `uvx rouseabout` and `pipx run rouseabout` run from
+    an environment in a cache, which cleaning it or the next version removes: a unit running it would
+    then fail at every start. The path as written: uvx's python links to an interpreter kept elsewhere."""
+    path = Path(os.path.abspath(program))
+    caches = [Path(env.get("XDG_CACHE_HOME") or Path(env.get("HOME") or Path.home()) / ".cache")]
+    if env.get("UV_CACHE_DIR"):
+        caches.append(Path(env["UV_CACHE_DIR"]))
+    found = next((cache for cache in caches if path.is_relative_to(cache)), None)
+    for index, part in enumerate(path.parts if found is None else ()):
+        if part == ".cache":  # e.g. pipx's own ~/.local/share/pipx/.cache
+            return Path(*path.parts[:index + 1])
+        if _UV_BUCKET.fullmatch(part):  # uv's cache wherever it is (uvx --cache-dir, uvx --no-cache)
+            return Path(*path.parts[:index])
+    return found
+
+
 WATCHDOG_SEC = 120
 
 
@@ -170,10 +190,17 @@ def inside_unit(cgroup_file: Path = Path("/proc/self/cgroup")) -> bool:
 def install(env: dict[str, str], out, run=subprocess.run, command: list[str] | None = None,
             path_env: str | None = None, config: Path | None = None, start: bool = True,
             cgroup_file: Path = Path("/proc/self/cgroup")) -> int:
+    command = command or own_command()
+    cache = cache_folder(command[0], env)
+    if cache is not None:  # refused: the unit would break at the next cache cleaning, long after this
+        print(f"this rouseabout runs from a cache ({cache}): the service would stop starting once that cache "
+              "is cleaned. Install it to stay (uv tool install rouseabout, or pipx install rouseabout), then "
+              "run `rouseabout service install` from there", file=out)
+        return 1
     target = unit_path(env)
     target.parent.mkdir(parents=True, exist_ok=True)
     path_env = path_env or env.get("PATH", "/usr/bin:/bin")
-    target.write_text(render_unit(command or own_command(), path_env, config), encoding="utf-8")
+    target.write_text(render_unit(command, path_env, config), encoding="utf-8")
     print(f"wrote {target}", file=out)
     for problem in path_problems(path_env):
         print(f"warning: PATH: {problem}; set a safe one with --path", file=out)

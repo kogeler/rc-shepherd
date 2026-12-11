@@ -28,6 +28,32 @@ With Claude Code's own options. The systemd unit itself is not sandboxed: the pr
 
 See [Security](security.md) for what this protects against, and what it does not.
 
+## The same tools for MCP clients on the machine
+
+`rouseabout mcp` serves the same four tools over stdio, for the MCP clients you run on the machine where rouseabout runs: Claude Code in a terminal, another agent.
+
+```bash
+claude mcp add rouseabout -- rouseabout mcp
+```
+
+or, in a client's configuration:
+
+```json
+{"mcpServers": {"rouseabout": {"command": "rouseabout", "args": ["mcp"]}}}
+```
+
+The [MCP Registry](https://registry.modelcontextprotocol.io) lists it as `io.github.kogeler/rouseabout`, run as `uvx rouseabout mcp`. A configuration file other than the default one is given as `rouseabout mcp --config FILE`.
+
+The client must start it as the user who runs the service. Many clients pass their servers only a few environment variables: without `XDG_RUNTIME_DIR`, rouseabout looks for the supervisor's state in systemd's folder of your user (`/run/user/<uid>`), where the service keeps it.
+
+- It does not go through the hub's MCP server and never gets its token. It works as `open` and `close` do: it reads the supervisor's state file and leaves requests, which the supervisor checks against discovery. It needs the service running for the same user; without it, `list_projects` still lists the projects and the other tools say that the supervisor is not running.
+- It has your rights, like any command you run, and none of the hub's restrictions apply to the client that uses it: what that client may do besides is its own business.
+- Projects are named as for the hub; a relative path (`./work/api`) is taken from your home folder, not from the client's.
+- `list_sessions` gives the idle time as the supervisor last read it (every 30 seconds).
+- It answers one call at a time: while `start_session` waits for a server (up to 30 seconds) or `stop_session` for it to stop, the next call waits.
+- It reads the configuration file at every call, as a command run each time would: a client can keep it running for days. With a file that cannot be loaded it still starts, and its tools say what is wrong.
+- `uvx rouseabout mcp` downloads and runs the latest release from PyPI, with your rights, each time the client starts it; the service runs the version you installed. They only share the state file and the requests, whose format stays compatible. Point the client at the installed `rouseabout`, or pin the version (`uvx rouseabout@X.Y.Z mcp`), when you want to choose what runs.
+
 ## Its lifecycle
 
 - The supervisor starts the MCP server, then the hub, and restarts it with backoff if it exits. If the MCP server cannot listen (`[hub] port` taken), the hub waits and both are tried again; a changed `port` applies when the service restarts.

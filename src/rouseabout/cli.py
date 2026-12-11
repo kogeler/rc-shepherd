@@ -14,7 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from rouseabout import __version__, activation, completion, doctor, hub, locate, service
+from rouseabout import __version__, client, completion, doctor, hub, locate, mcp, service
+from rouseabout.client import CliError, candidates_of, poke, read_state, state_project
 from rouseabout.config import (
     CONFIG_DIR_VAR,
     Config,
@@ -26,9 +27,8 @@ from rouseabout.config import (
     load_config,
     private_dir,
 )
-from rouseabout.discovery import HOME_REASON, DiscoveryError, discover, in_scope, is_trusted
+from rouseabout.discovery import HOME_REASON, in_scope, is_trusted
 from rouseabout.supervisor import (
-    SETTINGS_CHANGED,
     AlreadyRunning,
     Supervisor,
     build_command,
@@ -37,42 +37,9 @@ from rouseabout.supervisor import (
 )
 from rouseabout.units import format_duration
 
-
-class CliError(Exception):
-    def __init__(self, message: str, code: int = 1):
-        super().__init__(message)
-        self.code = code
-
-
-NOT_RUNNING = "supervisor not running (see `rouseabout service status`)"
 ALREADY_RUNNING_EXIT = 75  # EX_TEMPFAIL: systemd retries after RestartSec
-READY_AFTER = 3.0  # seconds an opened server must stay up before `open` reports it ready
-STATE_POLL = 0.25
 HUB_LOCK_WAIT = 60.0  # seconds `login` waits for the hub's files (the supervisor may be checking the hub)
 STATE_LABELS = {"available": "avail"}
-
-
-def read_state(cfg: Config) -> dict:
-    """The running supervisor's state. Its pid must hold the state folder's lock before anyone
-    signals it: a state file left by a supervisor that died may name a pid reused since."""
-    try:
-        private_dir(cfg.paths.state_file.parent)
-        state = json.loads(cfg.paths.state_file.read_text(encoding="utf-8"))
-    except UnsafeStateDir as exc:
-        raise CliError(str(exc)) from None
-    except (OSError, ValueError):
-        raise CliError(NOT_RUNNING) from None
-    if not isinstance(state, dict) or supervisor_pid(cfg.paths.state_file.parent) != state.get("pid"):
-        raise CliError(NOT_RUNNING + "; the state file is stale")
-    return state
-
-
-def poke(state: dict, sig: int = signal.SIGUSR1) -> None:
-    """Signal the supervisor of `state` (SIGUSR1: read the requests now)."""
-    try:
-        os.kill(state["pid"], sig)
-    except ProcessLookupError:  # it stopped since its state was read
-        raise CliError(NOT_RUNNING) from None
 
 
 def _signal_supervisor(cfg: Config, sig: int) -> bool:
@@ -90,56 +57,6 @@ def find_claude(cfg: Config, env) -> str:
         return locate.find(cfg.supervisor.claude_bin, service.installed_path(env) or env.get("PATH"), cfg.paths.home)
     except locate.NotFound as exc:
         raise CliError(str(exc)) from None
-
-
-def opened_set(cfg: Config) -> set[Path]:
-    """The supervisor's open set (the started projects), as last saved."""
-    try:
-        return set(activation.load_open(activation.open_file(cfg.paths.state_file)))
-    except UnsafeStateDir as exc:
-        raise CliError(str(exc)) from None
-
-
-def candidates_of(cfg: Config) -> list:
-    try:
-        return discover(cfg, opened=opened_set(cfg))
-    except DiscoveryError as exc:
-        raise CliError(str(exc)) from None
-
-
-def state_project(cfg: Config, state: dict, arg: str) -> dict:
-    """The project of the supervisor's state that `arg` names (name, path, or its last components)."""
-    projects = [p for p in state.get("projects", []) if isinstance(p, dict) and isinstance(p.get("path"), str)]
-    found = activation.match(arg, [Path(p["path"]) for p in projects], cfg.paths.home, Path.cwd())
-    # A label as shown names its project alone ("hub" is the hub, also next to a project called hub).
-    chosen = [p for p in projects if p.get("label") == arg] or [p for p in projects if Path(p["path"]) in found]
-    if not chosen:
-        raise CliError(f"unknown project: {arg} (see `rouseabout status`)")
-    if len(chosen) > 1:
-        raise CliError(f"{arg} names several projects: {', '.join(p.get('label') or p['path'] for p in chosen)}")
-    return chosen[0]
-
-
-def wait_state(cfg: Config, timeout: float, check, clock=time.monotonic, sleep=time.sleep):
-    """Poll the state file until `check(state)` returns something, or None at the timeout."""
-    deadline = clock() + timeout
-    while True:
-        result = check(read_state(cfg))
-        if result is not None or clock() >= deadline:
-            return result
-        sleep(STATE_POLL)
-
-
-def _handled(state: dict, request_id: str) -> bool:
-    """Whether the supervisor has handled the request: before that, its state says nothing about it."""
-    return request_id in (state.get("handled") or [])
-
-
-def _rejection(state: dict, request_id: str) -> str | None:
-    for item in state.get("rejected") or []:
-        if isinstance(item, dict) and item.get("id") == request_id:
-            return str(item.get("reason"))
-    return None
 
 
 # -- commands ------------------------------------------------------------------
@@ -218,52 +135,20 @@ def cmd_list(cfg: Config, args, env, out) -> int:
 
 
 def cmd_open(cfg: Config, args, env, out, clock=time.monotonic, sleep=time.sleep, wall=time.time) -> int:
-    state = read_state(cfg)
-    try:
-        candidate = activation.resolve(args.project, candidates_of(cfg), cfg.paths.home)
-    except activation.ResolveError as exc:
-        raise CliError(str(exc)) from None
-    label, path = candidate.label, str(candidate.path)
-    already = candidate.state == "open"
-    asked = wall()
-    request_id = request(cfg.paths.state_file, {"action": "open", "path": path})
-    poke(state)
+    opened = client.open_project(cfg, args.project, None if args.no_wait else args.timeout,
+                                 clock=clock, sleep=sleep, wall=wall)
+    label, result = opened.label, opened.project
     if args.no_wait:
         print(f"open requested for {label}", file=out)
         return 0
-
-    def check(current: dict):
-        reason = _rejection(current, request_id)
-        if reason is not None:
-            return f"error: {reason}"
-        if not _handled(current, request_id):
-            return None
-        project = next((p for p in current.get("projects", []) if p.get("path") == path), None)
-        if project is None:
-            return None
-        status = project.get("status")
-        if status == "served manually":
-            return project
-        if project.get("settings_changed"):
-            return f"error: {SETTINGS_CHANGED}: rouseabout restart {shlex.quote(label)}"
-        if (project.get("last_error_at") or 0) >= asked and status != "running":
-            return f"error: {project.get('last_error')}"
-        since = project.get("since")
-        if status == "running" and since and wall() - since >= READY_AFTER:
-            return project
-        return None
-
-    result = wait_state(cfg, args.timeout, check, clock, sleep)
     if result is None:
         raise CliError(f"{label} is not running after {args.timeout:g}s: see `rouseabout service logs`")
-    if isinstance(result, str):
-        raise CliError(f"cannot open {label}: {result.removeprefix('error: ')}")
     if result.get("status") == "served manually":
         print(f"{label} is served by a Remote Control started by hand (pid {result.get('pid')}): pick it in the "
               "Claude app under the name it was started with", file=out)
         return 0
     name = result.get("environment") or label
-    print(f"{label} is already open as \"{name}\"" if already else
+    print(f"{label} is already open as \"{name}\"" if opened.already else
           f"opened {label} as \"{name}\": pick it in the Claude app", file=out)
     return 0
 
@@ -274,27 +159,37 @@ def cmd_close(cfg: Config, args, env, out, clock=time.monotonic, sleep=time.slee
     label = project.get("label") or project["name"]
     if project.get("hub"):
         raise CliError("the hub is never closed (use restart hub)")
-    request_id = request(cfg.paths.state_file, {"action": "close", "path": project["path"], "force": args.force})
-    poke(state)
-
-    def check(current: dict):
-        reason = _rejection(current, request_id)
-        if reason is not None:
-            return reason
-        if not _handled(current, request_id):
-            return None
-        return "" if all(p.get("path") != project["path"] for p in current.get("projects", [])) else None
-
-    result = wait_state(cfg, cfg.supervisor.stop_timeout + 30, check, clock, sleep)
-    if result is None:
+    if not client.close_project(cfg, state, project, args.force, clock, sleep):
         raise CliError(f"{label} is still running: see `rouseabout service logs`")
-    if result:
-        raise CliError(f"cannot close {label}: {result}")
     if project.get("status") == "served manually":
         print(f"closed {label}; its server was started by hand (pid {project.get('pid')}) and keeps running",
               file=out)
     else:
         print(f"closed {label}", file=out)
+    return 0
+
+
+def cmd_mcp(cfg: Config, args, env, out, stdin=None, stdout=None) -> int:
+    """The hub's tools for the MCP clients of this machine, over stdio, until the client stops."""
+    def log(message: str, level: str = "info") -> None:
+        print(f"rouseabout mcp: {message}", file=sys.stderr, flush=True)
+
+    own = stdin is None and stdout is None  # the process's own streams
+    if own and (sys.stdin is None or sys.stdout is None):
+        raise CliError("mcp needs its standard input and output: an MCP client starts it with both")
+    if own and sys.stdin.isatty():
+        log("this is an MCP server on stdio, to be started by an MCP client (claude mcp add rouseabout -- "
+            "rouseabout mcp); Ctrl+D ends it")
+    # The configuration is read again at every call: an MCP server may run for days, and one
+    # started with a broken file says so in its answers instead of not starting.
+    tools = client.LocalTools(lambda: load_config(args.config, env, required=args.config_explicit)).tools()
+    try:
+        mcp.serve_stdio(tools, client.INSTRUCTIONS, stdin or sys.stdin.buffer, stdout or sys.stdout.buffer, log)
+    except BrokenPipeError:  # the client is gone with an answer on its way
+        if own:  # nothing more may be flushed to it when Python exits
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except KeyboardInterrupt:  # Ctrl+C in the client's terminal reaches its MCP servers too
+        return 130
     return 0
 
 
@@ -571,13 +466,15 @@ def cmd_completion(cfg: Config, args, env, out) -> int:
     return 0
 
 
-STATE_ONLY_COMMANDS = ("status", "restart", "completion", "close")
+# Usable with a configuration that cannot be loaded: they only talk to the running supervisor
+# (`mcp` loads the configuration itself, at every call).
+STATE_ONLY_COMMANDS = ("status", "restart", "completion", "close", "mcp")
 
 COMMANDS = {
     "run": cmd_run, "status": cmd_status, "list": cmd_list,
     "restart": cmd_restart, "reload": cmd_reload, "config": cmd_config, "doctor": cmd_doctor,
     "service": cmd_service, "completion": cmd_completion, "open": cmd_open, "close": cmd_close,
-    "trust": cmd_trust, "login": cmd_login,
+    "trust": cmd_trust, "login": cmd_login, "mcp": cmd_mcp,
 }
 
 
@@ -605,6 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("close", help="stop the server of a started project")
     p.add_argument("project", help="project name (api, work/api) or path")
     p.add_argument("--force", action="store_true", help="also when its sessions are working")
+    sub.add_parser("mcp", help="serve the hub's tools to an MCP client of this machine, over stdio")
     p = sub.add_parser("trust", help="run claude in a folder so that you can accept its trust prompt")
     p.add_argument("path", help="project folder")
     p = sub.add_parser("login", help="set up the hub (its own Claude login) and Remote Control for your projects "

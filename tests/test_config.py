@@ -57,7 +57,22 @@ def test_default_paths(home, tmp_path):
     assert default_state_file(env).name == "state.json"
     assert default_config_path({"HOME": "/h", "XDG_CONFIG_HOME": "/x"}) == Path("/x/rouseabout/config.toml")
     assert default_state_file({"XDG_RUNTIME_DIR": "/run/u"}) == Path("/run/u/rouseabout/state.json")
-    assert default_state_file({"XDG_RUNTIME_DIR": ""}) == Path(f"/tmp/rouseabout-{os.getuid()}/state.json")
+    # Without the variable (an MCP client passes few on): systemd's folder of this user when there is
+    # one, where the service keeps its state; else a folder of its own under /tmp.
+    fallback = Path(f"/tmp/rouseabout-{os.getuid()}/state.json")
+    run_user = tmp_path / "run-user"
+    assert default_state_file({"XDG_RUNTIME_DIR": ""}, run_user) == fallback
+    own = run_user / str(os.getuid())
+    own.parent.mkdir()
+    own.write_text("")  # not a folder
+    assert default_state_file({}, run_user) == fallback
+    own.unlink()
+    own.symlink_to(tmp_path)  # nor a link to one
+    assert default_state_file({}, run_user) == fallback
+    own.unlink()
+    own.mkdir()
+    assert default_state_file({}, run_user) == own / "rouseabout" / "state.json"
+    assert default_state_file({"XDG_RUNTIME_DIR": "/run/u"}, run_user) == Path("/run/u/rouseabout/state.json")
 
 
 def test_private_dir(tmp_path, monkeypatch):

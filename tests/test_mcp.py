@@ -1,6 +1,7 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 import http.client
+import io
 import json
 import socket
 import time
@@ -94,7 +95,7 @@ def test_protocol_errors(server):
     assert call(server, "resources/list")["error"] == {"code": -32601, "message": "method not found: resources/list"}
     assert call(server, "tools/list", params=None)["result"]["tools"]
     assert post(server, {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": []})[1]["error"]["code"] == -32602
-    assert post(server, [{"jsonrpc": "2.0", "id": 1, "method": "ping"}])[1]["error"]["code"] == -32600
+    assert post(server, [])[1]["error"]["code"] == -32600  # an empty batch
     assert post(server, {"id": 1, "method": "ping"})[1]["error"]["code"] == -32600
     assert post(server, None, raw=b"{nope")[0] == 400
     status, body = post(server, {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
@@ -200,3 +201,91 @@ def test_a_request_that_cannot_be_handed_to_a_thread(server, monkeypatch):
         mcp.McpServer.process_request(server, None, None)
     assert server.slots.acquire(blocking=False)  # its slot was given back
     server.slots.release()
+
+
+def stdio(data: bytes, out=None):
+    """Serve the lines of `data` over stdio; the answers, and what was logged."""
+    out = io.BytesIO() if out is None else out
+    logged = []
+    mcp.serve_stdio(TOOLS, "Be brief.", io.BytesIO(data), out,
+                    log=lambda message, level="info": logged.append((level, message)))
+    return [json.loads(line) for line in out.getvalue().splitlines()], logged
+
+
+def line(request_id, method, **params):
+    message = {"jsonrpc": "2.0", "method": method, "params": params}
+    if request_id is not None:
+        message["id"] = request_id
+    return json.dumps(message).encode() + b"\n"
+
+
+def test_stdio():
+    answers, logged = stdio(
+        line(1, "initialize", protocolVersion="2025-06-18")
+        + line(None, "notifications/initialized")  # a notification: no answer
+        + b"  \n"  # blank lines are skipped
+        + b"{not json\n"
+        + line(2, "tools/call", name="echo", arguments={"text": "bug"})
+        + line(3, "tools/call", name="echo", arguments={"text": "hé"})  # no newline at the end of the input
+        .rstrip(b"\n"))
+    assert answers[0]["result"]["protocolVersion"] == "2025-06-18"
+    assert answers[0]["result"]["instructions"] == "Be brief."
+    assert answers[1] == {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+    assert answers[2] == {"jsonrpc": "2.0", "id": 2, "error": {"code": -32603, "message": "internal error"}}
+    assert logged == [("error", "MCP request failed: RuntimeError('bug')")]
+    assert json.loads(answers[3]["result"]["content"][0]["text"]) == {"echo": {"text": "hé"}}
+    assert len(answers) == 4
+
+
+def test_stdio_client_gone():
+    class Gone(io.BytesIO):
+        def write(self, data):
+            raise BrokenPipeError
+
+    with pytest.raises(BrokenPipeError):  # the command ends on it
+        stdio(line(1, "ping") + line(2, "ping"), out=Gone())
+
+
+def test_stdio_takes_no_line_that_is_not_a_message():
+    """A line too long, nested too deep or with a value that is not JSON is refused; the next one is answered."""
+    long_line = b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"x": "' + b"x" * (3 * mcp.MAX_BODY)
+    answers, logged = stdio(long_line + b'"}}\n' + b"[" * 60_000 + b"\n"
+                            + b'{"jsonrpc": "2.0", "id": NaN, "method": "ping"}\n'
+                            + line(2, "ping") + b"x" * (mcp.MAX_BODY + 1))  # the input ends in a line too long
+    assert [a.get("error", {}).get("message") for a in answers] == [
+        "message too large", "parse error", "parse error", None, "message too large"]
+    assert answers[3] == {"jsonrpc": "2.0", "id": 2, "result": {}} and logged == []
+    exact = line(3, "ping").rstrip(b"\n")
+    exact += b" " * (mcp.MAX_BODY - len(exact) - 1) + b"\n"  # the longest line taken
+    assert len(exact) == mcp.MAX_BODY and stdio(exact)[0] == [{"jsonrpc": "2.0", "id": 3, "result": {}}]
+    with pytest.raises(ValueError, match="nested too deep"):
+        mcp.parse("[" * 200_000)
+    with pytest.raises(ValueError, match="Infinity is not JSON"):
+        mcp.parse('{"id": Infinity}')
+
+
+def test_batches():
+    """The 2025-03-26 revision has them: answered message by message, notifications without an answer."""
+    batch = [json.loads(line(1, "ping")), json.loads(line(None, "notifications/initialized")),
+             json.loads(line(2, "tools/call", name="echo", arguments={"text": "hi"})), "junk"]
+    answers, _ = stdio(json.dumps(batch).encode() + b"\n" + b"[]\n"
+                       + json.dumps([json.loads(line(None, "notifications/initialized"))]).encode() + b"\n")
+    assert [a["id"] for a in answers[0]] == [1, 2, None] and answers[0][2]["error"]["code"] == -32600
+    assert answers[1] == {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+    assert len(answers) == 2  # a batch of notifications gets no answer
+
+
+def test_a_batch_over_http(server):
+    status, body = post(server, [{"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                                 {"jsonrpc": "2.0", "id": 2, "method": "ping"}])
+    assert status == 200 and [a["id"] for a in body] == [1, 2]
+    assert post(server, [{"jsonrpc": "2.0", "method": "notifications/initialized"}]) == (202, None)
+    assert post(server, None, raw=b'{"jsonrpc": "2.0", "id": NaN, "method": "ping"}')[0] == 400
+
+
+def test_a_bug_without_a_log():
+    tools = {tool.name: tool for tool in TOOLS}
+    answer = mcp.answer({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                         "params": {"name": "echo", "arguments": {"text": "bug"}}}, tools)
+    assert answer["error"]["code"] == -32603
+    assert mcp.answer("not a message", tools)["error"]["code"] == -32600
