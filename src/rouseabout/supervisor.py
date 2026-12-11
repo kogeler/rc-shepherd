@@ -55,7 +55,8 @@ NEEDS = {"login": "login required", "remote": "Remote Control not enabled", "cla
 PUMP_JOIN = 1.0  # seconds reap waits for the last output of an exited server
 IDLE_CHECK_EVERY = 30.0  # seconds between two idle checks of a server
 MEMORY_EVERY = 30.0  # seconds between two memory readings of a server
-REJECTED_KEPT = 20  # rejected open/close requests (and ids of the handled ones) kept in the state file
+REJECTED_KEPT = 50  # rejected requests (and ids of the handled ones) kept in the state file: a
+# restart of every project from `rouseabout mcp` gives one rejection per project left alone
 REQUEST_MAX_AGE = 300.0  # seconds after which a request nobody handled is dropped (its command gave up)
 CALL_TIMEOUT = 60.0  # seconds an MCP tool waits for the supervisor's loop, at least
 MEMORY_RETRY = 10.0  # seconds between two checks of the free memory a server waits for
@@ -656,12 +657,14 @@ class Supervisor:
                      + [child.started_wall, opened])
         return max(self.wall() - latest, 0.0)
 
-    def reload_config(self, apply: bool) -> None:
+    def reload_config(self, apply: bool) -> str | None:
+        """Read the configuration file again (`apply`: restart the servers whose options changed).
+        What is wrong with it when it is invalid (the previous one is kept), else None."""
         try:
             new = load_config(self.cfg.paths.config_file, self.env)
         except ConfigError as exc:
             self.log(f"configuration not reloaded, keeping the previous one: {exc}", level="error")
-            return
+            return str(exc)
         new.paths.state_file = self.cfg.paths.state_file
         if isinstance(self.log, Logger):
             self.log.fmt = new.supervisor.log_format
@@ -671,6 +674,7 @@ class Supervisor:
         self.cfg = new
         self.log("configuration reloaded" + (" (applying changes)" if apply else ""))
         self.sync(apply)
+        return None
 
     def sync(self, apply: bool = False) -> bool:
         """Match the servers to discovery and the open set; False when discovery could not run."""
@@ -748,7 +752,8 @@ class Supervisor:
         child.options = options
 
     def reject(self, data: dict, reason: str) -> None:
-        self.log(f"{data.get('action')} refused: {reason}", Path(str(data.get("path"))).name, "warning")
+        path = data.get("path")
+        self.log(f"{data.get('action')} refused: {reason}", Path(str(path)).name if path else None, "warning")
         self.rejected.append({"id": data.get("id"), "path": data.get("path"), "reason": reason, "at": self.wall()})
         del self.rejected[:-REJECTED_KEPT]
 
@@ -949,23 +954,84 @@ class Supervisor:
     def tool_sessions(self) -> dict:
         return sessions_listing(self.snapshot(fresh_idle=True), self.wall())
 
-    def tool_stop(self, project: str, force: bool) -> dict:
-        paths = list(self.children)
-        exact = [path for path, child in self.children.items() if child.label == project]  # "hub" is the hub
-        found = exact or activation.match(project, paths, self.cfg.paths.home, self.cfg.paths.home)
+    def _server_named(self, project: str) -> Child:
+        """The server that `project` names, as list_sessions shows it ("hub" is the hub)."""
+        exact = [path for path, child in self.children.items() if child.label == project]
+        found = exact or activation.match(project, list(self.children), self.cfg.paths.home, self.cfg.paths.home)
         if len(found) != 1:
             names = ", ".join(self.children[p].label or p.name for p in found)
             raise mcp.ToolError(f"{project} names several servers: {names}" if found else
                                 f"no running server for {project}: see list_sessions")
-        child = self.children[found[0]]
+        return self.children[found[0]]
+
+    def tool_stop(self, project: str, force: bool) -> dict:
+        child = self._server_named(project)
         by_hand = child.proc is None and child.external_pid
-        reason = self.close_path(found[0], force)
+        reason = self.close_path(child.path, force)
         if reason:
             raise mcp.ToolError(f"{project}: {reason}")
         if by_hand:
             return {"project": project, "status": "closed",
                     "note": f"its server was started by hand (pid {by_hand}) and keeps running"}
         return {"project": project, "status": "stopped"}
+
+    def tool_restart(self, project: str | None, force: bool) -> dict:
+        """restart_session: the server of one started project (`project`, as list_sessions names it), or
+        of every one (None). What the hub then waits for: the restarted ones and when it was asked."""
+        child = None if project is None else self._server_named(project)
+        if child is not None and child.is_hub:
+            raise mcp.ToolError(f"{project}: {hub.HUB_NOT_RESTARTED}")
+        asked = self.wall()
+        targets, skipped = self.restart_started(None if child is None else child.path, force)
+        if child is not None and child.path in skipped:
+            raise mcp.ToolError(f"{project}: {skipped[child.path]}")
+        return {"asked": asked,
+                "restarted": [{"project": c.label or c.name, "path": c.path, "environment": c.environment}
+                              for c in targets if c.path not in skipped],
+                "skipped": [{"project": c.label or c.name, "reason": skipped[c.path]}
+                            for c in targets if c.path in skipped]}
+
+    def restart_started(self, path: Path | None, force: bool) -> tuple[list[Child], dict[Path, str]]:
+        """What restart_session does, for the hub and for `rouseabout mcp`: read the configuration
+        again (so that a change applies), then restart the server of the started project at `path`,
+        or of every started project (None); never the hub's. The servers it looked at, and why the
+        ones skipped were. ToolError when the configuration is invalid (nothing is restarted)."""
+        error = self.reload_config(apply=False)
+        if error is not None:
+            raise mcp.ToolError(f"the configuration is invalid, nothing was restarted: {error}")
+        if path is None:
+            targets = [c for c in self.children.values() if not c.is_hub]
+        elif path not in self.children or self.children[path].is_hub:
+            raise mcp.ToolError(hub.HUB_NOT_RESTARTED if path in self.children else "not started: see list_sessions")
+        else:
+            targets = [self.children[path]]
+        return targets, self.restart_servers(targets, force)
+
+    def restart_servers(self, children: list[Child], force: bool) -> dict[Path, str]:
+        """Restart servers, all at once, with their current options; one waiting to start again
+        starts now. Not one served by a Remote Control started by hand, nor, without `force`, one
+        whose sessions work. Why each skipped one was."""
+        skipped: dict[Path, str] = {}
+        stopping = []
+        for child in children:
+            if child.proc is None and child.external_pid is not None:
+                skipped[child.path] = (f"served by a Remote Control started by hand (pid {child.external_pid}): "
+                                       "restart that one yourself")
+            elif not force and child.proc is not None and self.idle_for(child) is None:
+                skipped[child.path] = "its sessions are working: wait, or use force (it interrupts them)"
+            else:
+                self.log("restart requested", child.name)
+                if child.proc is not None:
+                    stopping.append(child)
+                    child.restarts += 1
+                child.failures = 0
+                continue
+            self.log(f"not restarted: {skipped[child.path]}", child.name, "warning")
+        self.stop_children(stopping)
+        for child in children:
+            if child.path not in skipped:
+                child.next_start = self.clock()
+        return skipped
 
     def start_mcp(self) -> None:
         """The hub's MCP server on 127.0.0.1, with a token only the hub server gets. When it cannot
@@ -1019,21 +1085,28 @@ class Supervisor:
         return apply
 
     def restart_project(self, data: dict) -> None:
-        targets = list(self.children.values()) if data.get("all") is True else \
+        """`rouseabout restart` (any server, the hub included, whatever its sessions do), or, with
+        `tool`, restart_session for `rouseabout mcp`: each project skipped is a rejection of the
+        request with that project's path."""
+        tool, force = data.get("tool", False), data.get("force", False)
+        if not isinstance(tool, bool) or not isinstance(force, bool):
+            self.reject(data, "malformed request: tool or force")
+            return
+        everything = data.get("all") is True
+        if tool:
+            try:
+                _targets, skipped = self.restart_started(None if everything else Path(str(data.get("path"))), force)
+            except mcp.ToolError as exc:
+                self.reject(data, str(exc))
+                return
+            for path, reason in skipped.items():
+                self.reject({**data, "path": str(path)}, reason)
+            return
+        targets = list(self.children.values()) if everything else \
             [c for c in self.children.values() if str(c.path) == data.get("path")]
         if not targets:
             self.log(f"restart requested for an unknown project: {data.get('path')}", level="warning")
-        for child in targets:
-            if child.proc is None and child.external_pid is not None:
-                self.log(f"not restarted: served by a Remote Control started by hand (pid {child.external_pid})",
-                         child.name, "warning")
-                continue
-            self.log("restart requested", child.name)
-            if child.proc is not None:
-                self.stop_children([child])
-                child.restarts += 1
-            child.failures = 0
-            child.next_start = self.clock()
+        self.restart_servers(targets, force=True)
 
     def close_idle(self) -> None:
         """Close the opened servers whose sessions have been idle for idle_stop."""

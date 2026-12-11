@@ -5,7 +5,7 @@
 One process, `rouseabout run`, started by the systemd user unit:
 
 - **the supervisor loop**: discovery, starting and restarting servers, idle and update checks, process tracking, the state file; it wakes every second, or at once on a request;
-- **the MCP server**: a thread serving the hub's four tools on `127.0.0.1`; every call runs in the loop;
+- **the MCP server**: a thread serving the hub's tools on `127.0.0.1`; every call runs in the loop;
 - **the servers**: one `claude remote-control` per started project, plus the hub's, each a child process leading its own process session.
 
 The CLI talks to it through the runtime folder (`$XDG_RUNTIME_DIR/rouseabout`): it reads `state.json`, drops requests into `requests/` and wakes the loop with `SIGUSR1`. `SIGHUP` reloads the configuration. Before it signals anything, the CLI checks that the pid in `state.json` holds the folder's lock: a state file left by a supervisor that died may name a pid reused since.

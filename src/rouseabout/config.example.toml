@@ -71,7 +71,12 @@ extra_args = []
 # can read them: no secrets. Outputs and the state file show the names only.
 # ROUSEABOUT_*, NOTIFY_SOCKET and WATCHDOG_* are refused. CLAUDE_CONFIG_DIR
 # (absolute or ~/...) gives the projects another Claude configuration, which
-# discovery, idle checks, `trust` and `login` then use too.
+# discovery, idle checks, `trust` and `login` then use too. Example: let the
+# sessions use the full 1M context window before they compact (Claude Code's
+# `auto` window is 400K on the current 1M models):
+#   env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = "1000000" }
+# A change applies when a server restarts (restart_session from the hub, or
+# `rouseabout reload --apply`).
 env = {}
 
 [hub]

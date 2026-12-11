@@ -11,7 +11,7 @@ Open items only.
 - [ ] Check in the Claude app that the environment `start_session` returns can be picked
   and used, how a `{parent}/{name}` name is shown, and the memory of an idle server with
   and without `create_session`. (Already checked with Claude Code 2.1.341: the hub's
-  sessions get only `Read` and the four MCP tools, cannot read outside their folder,
+  sessions get only `Read` and the MCP tools, cannot read outside their folder,
   load `CLAUDE.md`, and run from the read-only folder with their own configuration.)
 
 - [ ] After the first release that goes to PyPI (0.10.0): check the PyPI page (the README
@@ -22,7 +22,7 @@ Open items only.
   restrict the deployment branches to `main` (PyPI trusts the workflow file and the
   environment, whatever the branch), and consider required reviewers.
 - [ ] Try `rouseabout mcp` from a real MCP client (`claude mcp add rouseabout -- rouseabout
-  mcp`): the four tools, and `uvx rouseabout mcp` once the package is on PyPI.
+  mcp`): the tools, and `uvx rouseabout mcp` once the package is on PyPI.
 
 ## Optional: architectural changes (only if the tool proves useful)
 

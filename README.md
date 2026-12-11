@@ -19,7 +19,7 @@ One always-on Remote Control environment, the **hub**, in the Claude app. Ask it
 [Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) serves one folder per process, and the Claude app can only pick among the ones already running. Keeping a server alive for every project costs memory; starting one means SSH and tmux. rouseabout keeps just the hub running and starts the rest when you ask.
 
 - 📱 **Any project, from the app.** Every trusted folder under your project roots, by name: `api`, or `work/api`.
-- 🔒 **A hub that can do nothing else.** No shell, no files, no web: four tools to list, start, track and stop projects.
+- 🔒 **A hub that can do nothing else.** No shell, no files, no web: five tools to list, start, track, restart and stop projects.
 - 🪶 **Cheap when idle.** Started projects close after 4 idle hours; nothing to declare per project.
 - 🛡️ **Nothing escapes it.** Crashes restart with backoff, a watchdog restarts a hung supervisor, every process a server starts is tracked.
 - 🔄 **Update-aware.** Servers move to a new Claude Code once their sessions are idle.
@@ -38,7 +38,7 @@ rouseabout service install       # start it, now and at every boot
 
 Then open the Claude app, pick **hub**, and say "start api".
 
-The same four tools are there for MCP clients on the machine (Claude Code in a terminal, other agents): `rouseabout mcp` serves them over stdio, through the running service. See [The hub](https://github.com/kogeler/rouseabout/blob/main/doc/hub.md).
+The same tools are there for MCP clients on the machine (Claude Code in a terminal, other agents): `rouseabout mcp` serves them over stdio, through the running service. See [The hub](https://github.com/kogeler/rouseabout/blob/main/doc/hub.md).
 
 ## Documentation
 

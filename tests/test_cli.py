@@ -772,6 +772,76 @@ def test_local_list_and_stop_sessions(env, demand, kills):
     assert use(tools, "stop_session", project="web") == "error: cannot close web: its sessions are working"
 
 
+def test_local_restart_session(env, demand, kills):
+    from rouseabout.config import default_state_file
+    state_file = default_state_file(env)
+    working = "its sessions are working: wait, or use force (it interrupts them)"
+    web = project(demand["web"], "web", environment="work/web")
+    api = project(demand["api"], "work/api", environment="work/api")
+    demand_state(env, [HUB, web, api])
+    tools, _ = local(env)
+    assert use(tools, "restart_session", project="hub") == f"error: hub: {hub.HUB_NOT_RESTARTED}"
+    assert use(tools, "restart_session", project="nope") == "error: unknown project: nope (see list_sessions)"
+    assert kills == []
+
+    def every(sup):  # web restarted, api left alone, and one that closed meanwhile
+        sent = sup.request()
+        demand_state(env, [HUB, {**web, "since": sup.now - 5}, api], handled=[sent["id"]], rejected=[
+            {"id": "older", "path": None, "reason": "x"},
+            {"id": sent["id"], "path": str(demand["api"]), "reason": working},
+            {"id": sent["id"], "path": "/gone/old", "reason": "not started: see list_sessions"}])
+
+    tools, _ = local(env, every)
+    assert use(tools, "restart_session") == {
+        "restarted": [{"project": "web", "environment": "work/web", "status": "running"}],
+        "skipped": [{"project": "work/api", "reason": working}, {"project": "old", "reason": "not started: see "
+                                                                                        "list_sessions"}],
+        "next": "open sessions reconnect by themselves; the user can also start new ones there"}
+    assert queued(state_file) == [{"action": "restart", "tool": True, "force": False, "all": True}]
+    assert kills[-1] == (4242, signal.SIGUSR1)
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+
+    def later(sup):  # handled, then the server goes away, or fails to start
+        sent = sup.request()
+        if sup.calls == 1:
+            demand_state(env, [HUB, {**web, "since": None, "status": "pending"},
+                               {**api, "since": None, "status": "pending"}], handled=[sent["id"]])
+        else:
+            demand_state(env, [HUB, {**api, "since": None, "status": "pending", "last_error": "no claude",
+                                     "last_error_at": sup.now}], handled=[sent["id"]])
+
+    tools, _ = local(env, later)
+    assert use(tools, "restart_session", force=True)["restarted"] == [
+        {"project": "web", "environment": None, "status": "closed before it was up"},
+        {"project": "work/api", "environment": "work/api", "status": "no claude"}]
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+
+    demand_state(env, [HUB, web])
+    tools, sup = local(env, lambda s: demand_state(env, [HUB, {**web, "since": s.now}], handled=[s.request()["id"]]))
+    assert use(tools, "restart_session", project="web", force=True) == {  # never up for 3 s here
+        "restarted": [{"project": "web", "environment": "work/web", "status": "starting"}], "skipped": [],
+        "next": "some are not up yet: check list_sessions in a moment; open sessions reconnect by themselves"}
+    assert queued(state_file) == [{"action": "restart", "tool": True, "force": True, "path": str(demand["web"])}]
+    assert sup.now - 1000.0 >= hub.START_WAIT
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+
+    def refused(reason, path):
+        return lambda s: demand_state(env, [HUB, web], handled=[s.request()["id"]],
+                                      rejected=[{"id": s.request()["id"], "path": path, "reason": reason}])
+
+    assert use(local(env, refused(working, str(demand["web"])))[0], "restart_session", project="web") == (
+        f"error: web: {working}")
+    assert use(local(env, refused("the configuration is invalid, nothing was restarted: x", None))[0],
+               "restart_session") == "error: the configuration is invalid, nothing was restarted: x"
+    tools, sup = local(env)  # never handled
+    assert use(tools, "restart_session", project="web") == (
+        "error: the supervisor is still at it: check list_sessions in a moment")
+    assert sup.now - 1000.0 >= cli.load_config(None, env).supervisor.stop_timeout + 30
+
+
 def messages_bytes(messages):
     return b"".join(json.dumps(m).encode() + b"\n" for m in messages)
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.0
+
+The hub restarts the servers of started projects, so a change to the configuration applies from the phone.
+
+- `restart_session`, a fifth MCP tool (the hub's, and `rouseabout mcp`'s): restarts the server of one started project, or of every started project, after reading the configuration again. Open sessions reconnect by themselves. A project whose sessions work is left alone unless `force`, and so is a server started by hand; the answer says which, and why. The hub is never restarted by a tool (`rouseabout restart hub` does it), and its instructions say to restart only when asked.
+- The configuration reference and Troubleshooting explain the 400K context the Claude apps show on 1M models (Claude Code's `auto` auto-compact window) and how to use the full window: `[defaults] env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = "1000000" }`. rouseabout sets nothing by default.
+
 ## 0.12.0
 
 Projects started from the hub run with full access by default: a session driven from the phone no longer asks before every command.

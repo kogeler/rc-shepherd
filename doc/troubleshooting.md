@@ -36,6 +36,7 @@ rouseabout service logs -f # what the supervisor and Claude Code print
 | `cannot start the hub's MCP server on 127.0.0.1:PORT` | Another program uses `[hub] port`: free it, or set `port = 0` (any free port) and restart the service |
 | `rouseabout mcp` answers `supervisor not running` while the service runs | The MCP client started it as another user, or with an `XDG_RUNTIME_DIR` that is not the service's (unset is fine: `/run/user/<uid>` is then used). Compare `rouseabout status` in a terminal |
 | `status`: `settings file changed` | Claude Code starts no new session on that server until it restarts: `rouseabout reload --apply` |
+| Sessions in the Claude app show a 400K context on a 1M model | Not a limit rouseabout sets: Claude Code's `auto` auto-compact window, which Anthropic tunes per model (400K on the current 1M models) to lower the cost of long sessions. The model keeps its 1M window; the conversation is compacted near 400K. To use the full window in the projects' sessions, set `[defaults] env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = "1000000" }`, then restart their servers (`restart_session` from the hub, or `rouseabout reload --apply`). Longer requests use more of your plan's limits |
 | A started project never closes | Something its sessions started still runs (a dev server, `tmux`…): it counts as work. Stop it, or `rouseabout close --force` |
 
 ## Limitations

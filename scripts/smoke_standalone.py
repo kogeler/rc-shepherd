@@ -37,6 +37,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+# The MCP tools, in the order the hub and `rouseabout mcp` list them.
+TOOLS = ("list_projects", "start_session", "list_sessions", "stop_session", "restart_session")
 FAKE_CLAUDE = """#!/bin/sh
 LOG={log}
 case "$1" in
@@ -44,7 +46,8 @@ case "$1" in
     remote-control) ;;
     -p) printf '%s' '{{"type": "system", "subtype": "init", "tools": ["Read", "EndConversation", '
         printf '%s' '"mcp__rouseabout__list_projects", "mcp__rouseabout__start_session", '
-        printf '%s\\n' '"mcp__rouseabout__list_sessions", "mcp__rouseabout__stop_session"]}}'
+        printf '%s' '"mcp__rouseabout__list_sessions", "mcp__rouseabout__stop_session", '
+        printf '%s\\n' '"mcp__rouseabout__restart_session"]}}'
         exec sleep 300 ;;
     *) echo '{{"loggedIn": true}}'; exit 0 ;;
 esac
@@ -325,7 +328,7 @@ def on_demand(exe: Path, root: Path) -> None:
         mcp_call(url, token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                             "clientInfo": {"name": "smoke", "version": "1"}})
         names = [t["name"] for t in mcp_call(url, token, "tools/list", {})["tools"]]
-        if names != ["list_projects", "start_session", "list_sessions", "stop_session"]:
+        if names != list(TOOLS):
             fail(f"unexpected tools: {names}")
         available = [p["name"] for p in tool(url, token, "list_projects")["projects"] if p["state"] == "available"]
         if available != ["smoke-app"]:
@@ -336,8 +339,11 @@ def on_demand(exe: Path, root: Path) -> None:
         served = [s["name"] for s in tool(url, token, "list_sessions")["sessions"]]
         if served != ["hub", "smoke-app"]:
             fail(f"list_sessions: {served}")
+        restarted = tool(url, token, "restart_session", project="smoke-app", force=True)["restarted"]
+        if [(r["project"], r["status"]) for r in restarted] != [("smoke-app", "running")]:
+            fail(f"restart_session: {restarted}")
         tool(url, token, "stop_session", project="smoke-app", force=True)
-        print("ok hub MCP tools: list_projects, start_session, list_sessions, stop_session")
+        print("ok hub MCP tools: " + ", ".join(TOOLS))
         stdio_tools(exe, box, env)
     finally:
         stop(supervisor)
@@ -350,16 +356,17 @@ def stdio_tools(exe: Path, box: Sandbox, env: dict[str, str]) -> None:
              ("tools/list", {}),
              ("tools/call", {"name": "start_session", "arguments": {"project": "smoke-app"}}),
              ("tools/call", {"name": "list_sessions", "arguments": {}}),
+             ("tools/call", {"name": "restart_session", "arguments": {"force": True}}),
              ("tools/call", {"name": "stop_session", "arguments": {"project": "smoke-app", "force": True}})]
     lines = [json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params})
              for n, (method, params) in enumerate(calls, 1)]
     lines.insert(1, json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
     done = run([exe, "mcp", "--config", box.config], env=env, input="\n".join(lines) + "\n", timeout=120)
     answers = [json.loads(line) for line in done.stdout.splitlines()]  # nothing but MCP messages
-    if [a.get("id") for a in answers] != [1, 2, 3, 4, 5] or done.stderr:
+    if [a.get("id") for a in answers] != [1, 2, 3, 4, 5, 6] or done.stderr:
         fail(f"rouseabout mcp answered:\n{done.stdout}{done.stderr}")
     names = [t["name"] for t in answers[1]["result"]["tools"]]
-    if names != ["list_projects", "start_session", "list_sessions", "stop_session"]:
+    if names != list(TOOLS):
         fail(f"rouseabout mcp: unexpected tools: {names}")
     values = []
     for answer in answers[2:]:
@@ -367,11 +374,12 @@ def stdio_tools(exe: Path, box: Sandbox, env: dict[str, str]) -> None:
         if result.get("isError") is not False:
             fail(f"rouseabout mcp: {answer}")
         values.append(json.loads(result["content"][0]["text"]))
-    started, sessions, stopped = values
+    started, sessions, restarted, stopped = values
     if started["status"] != "running" or [s["name"] for s in sessions["sessions"]] != ["hub", "smoke-app"] \
+            or [(r["project"], r["status"]) for r in restarted["restarted"]] != [("smoke-app", "running")] \
             or stopped["status"] != "stopped":
         fail(f"rouseabout mcp: {values}")
-    print("ok rouseabout mcp: start_session, list_sessions, stop_session over stdio")
+    print("ok rouseabout mcp: start_session, list_sessions, restart_session, stop_session over stdio")
 
 
 def systemd(exe: Path, root: Path) -> None:

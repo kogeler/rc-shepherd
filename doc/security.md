@@ -14,13 +14,13 @@ Restricted with Claude Code's own options, not with systemd, which would also re
 
 - It runs in `~/.local/state/rouseabout/hub`, owned by rouseabout, read-only, rewritten at every start.
 - It has its own Claude configuration (`CLAUDE_CONFIG_DIR`, mode 0700): its own login, and none of your settings, allow rules, hooks, plugins, skills or MCP servers. rouseabout writes the trust of the hub folder there, never in your `~/.claude.json`.
-- Its sessions run with `--permission-mode dontAsk` and deny rules for every tool Claude Code reports but `Read`, `EndConversation` and the four MCP tools, checked before each start (and again if Claude Code changed on disk meanwhile); hooks and bypass mode are disabled, claude.ai connectors are off. The check is a print-mode session killed as soon as it lists its tools (in about 0.2 s): it has no time to work.
+- Its sessions run with `--permission-mode dontAsk` and deny rules for every tool Claude Code reports but `Read`, `EndConversation` and its MCP tools, checked before each start (and again if Claude Code changed on disk meanwhile); hooks and bypass mode are disabled, claude.ai connectors are off. The check is a print-mode session killed as soon as it lists its tools (in about 0.2 s): it has no time to work.
 - Its folder, configuration and settings have one writer at a time (a lock): the supervisor while it prepares or runs the hub, `login` while it sets it up. A Remote Control started by hand in its folder is never taken for the hub.
 - The MCP server listens on `127.0.0.1` only and needs a token generated at every start, kept in memory and given to the hub's server and its tool checks alone; other servers never get it, nor the hub's configuration folder or systemd's notification socket, and `[defaults].env` cannot set them. Foreign `Host` and `Origin` headers are refused (DNS rebinding), and a refused request closes its connection, so that nothing after it is read as a request. Any local user can connect to the port: a connection silent for 30 s is closed, and at most 64 are open at once. Processes of your own user can read the token from `/proc`, like everything else of yours; sessions of other projects already have your rights.
 
 ## `rouseabout mcp`
 
-The same four tools over stdio, for the MCP clients you run on the machine. Details in [The hub](hub.md#the-same-tools-for-mcp-clients-on-the-machine).
+The same tools over stdio, for the MCP clients you run on the machine. Details in [The hub](hub.md#the-same-tools-for-mcp-clients-on-the-machine).
 
 - It is a command of yours, with your rights and no more: it reads the supervisor's state file and leaves requests in its runtime folder, as `open` and `close` do. It opens no port and never gets the token of the hub's MCP server.
 - The supervisor checks each of its requests against discovery, as it does for the hub: it can only start a project that is listed, and never stops the hub.
