@@ -232,7 +232,11 @@ def cmd_trust(cfg: Config, args, env, out, stdin=None, run=subprocess.run) -> in
 
 def cmd_login(cfg: Config, args, env, out, stdin=None, run=subprocess.run, enable=hub.enable_remote,
               harden=hub.harden, lock=hub.lock, clock=time.monotonic, sleep=time.sleep) -> int:
-    """Log the hub in to Claude in its own configuration, and enable its Remote Control (once per machine)."""
+    """Log the hub in to Claude in its own configuration, and enable its Remote Control; check that you
+    are logged in yourself, and that your configuration has Remote Control enabled (once per machine).
+    `--check` only tells what is missing, without a terminal."""
+    if args.check:
+        return login_check(cfg, env, out, run)
     stdin = stdin or sys.stdin
     if not (stdin.isatty() and out.isatty()):
         raise CliError("no terminal: run rouseabout login in a terminal", 2)
@@ -246,7 +250,7 @@ def cmd_login(cfg: Config, args, env, out, stdin=None, run=subprocess.run, enabl
         raise CliError(f"cannot prepare the hub: {exc}") from None
     claude = find_claude(cfg, env)
     changed = False  # whether the hub's server has to start again
-    print("Step 1/2: the hub, with a Claude configuration of its own", file=out)
+    print("Step 1/3: the hub, with a Claude configuration of its own", file=out)
     logged_in = hub.logged_in(claude, config_dir, env, run)
     if logged_in:
         print(f"the hub is already logged in to Claude ({config_dir})", file=out)
@@ -263,6 +267,7 @@ def cmd_login(cfg: Config, args, env, out, stdin=None, run=subprocess.run, enabl
                 changed = True
         finally:
             os.close(fd)
+    own_login(cfg, claude, env, args, out, run)
     enable_own_remote(cfg, env, out, stdin, enable, claude)
     try:
         state = read_state(cfg)
@@ -293,6 +298,49 @@ def _hub_lock(paths, lock, out, clock, sleep) -> int:
             print("waiting for the hub's files (the supervisor is checking the hub)", file=out, flush=True)
             told = True
         sleep(0.5)
+
+
+def _own_env(cfg: Config, env: dict[str, str]) -> dict[str, str]:
+    """The environment of your own Claude Code, as projects' servers get it (never the hub's MCP access)."""
+    return {k: v for k, v in cfg.person_env(env).items() if k not in (hub.URL_VAR, hub.TOKEN_VAR)}
+
+
+def login_check(cfg: Config, env: dict[str, str], out, run=subprocess.run) -> int:
+    """`rouseabout login --check`: what `rouseabout login` would still have to do, without a terminal; 1
+    when something is missing (the hub could not run, or projects could not start)."""
+    try:
+        claude = find_claude(cfg, env)
+    except CliError as exc:
+        print(f"missing: {exc}", file=out)
+        return 1
+    own_dir = cfg.paths.claude_json.parent
+    checks = [(hub.logged_in(claude, cfg.paths.hub_config_dir, env, run), "the hub's Claude login"),
+              (hub.remote_enabled(cfg.paths.hub_config_dir), "Remote Control for the hub"),
+              (hub.claude_logged_in(claude, _own_env(cfg, env), run), "your own Claude login (projects use it)"),
+              (hub.remote_enabled(own_dir), "Remote Control in your own Claude configuration")]
+    for done, what in checks:
+        print(f"ok: {what}" if done else f"missing: {what}", file=out)
+    if all(done for done, _ in checks):
+        return 0
+    print("run `rouseabout login` in a terminal", file=out)
+    return 1
+
+
+def own_login(cfg: Config, claude: str, env: dict[str, str], args, out, run) -> None:
+    """Step 2: your own Claude login, which projects' servers use (the hub's is its own)."""
+    print("\nStep 2/3: your own Claude login (your projects' servers use it)", file=out)
+    own_env = _own_env(cfg, env)
+    if hub.claude_logged_in(claude, own_env, run):
+        print("  already logged in", file=out)
+        return
+    print("  you are not logged in to Claude: logging you in (claude auth login)", file=out, flush=True)
+    try:
+        run([claude, "auth", "login", *(["--sso"] if args.sso else [])], env=own_env, check=False)
+    except OSError as exc:
+        raise CliError(f"cannot run {claude}: {exc}") from None
+    if not hub.claude_logged_in(claude, own_env, run):
+        raise CliError("you are still not logged in to Claude: run `claude auth login`, then rouseabout login again")
+    print("  logged in", file=out)
 
 
 def _hub_login(claude: str, config_dir: Path, claude_env, args, env, out, run) -> None:
@@ -329,7 +377,7 @@ def _hub_remote(cfg: Config, claude: str, claude_env, out, enable, harden) -> No
 def enable_own_remote(cfg: Config, env, out, stdin, enable, claude: str) -> None:
     """Have the person answer Claude Code's one-time question in their own configuration (projects' servers use it)."""
     own_config = cfg.paths.claude_json.parent  # the home folder, unless [defaults].env sets CLAUDE_CONFIG_DIR
-    print("\nStep 2/2: Remote Control in your own Claude configuration", file=out)
+    print("\nStep 3/3: Remote Control in your own Claude configuration", file=out)
     if hub.remote_enabled(own_config):
         print("  already enabled", file=out)
         return
@@ -354,7 +402,7 @@ def enable_own_remote(cfg: Config, env, out, stdin, enable, claude: str) -> None
   Remote Control: answer yes to both. It is stopped as soon as Remote Control is enabled; Ctrl+C
   cancels.
 """, file=out, flush=True)
-    own_env = {k: v for k, v in cfg.person_env(env).items() if k not in (hub.URL_VAR, hub.TOKEN_VAR)}
+    own_env = _own_env(cfg, env)
     done = enable(command, folder, own_env, out, recorded=lambda: hub.remote_enabled(own_config),
                   timeout=hub.ANSWER_TIMEOUT, stdin=stdin.fileno())
     if not done:  # recorded, or up ("Ready"/"Connected"): Claude Code's wording and keys change
@@ -508,6 +556,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("login", help="set up the hub (its own Claude login) and Remote Control for your projects "
                                      "(once per machine)")
     p.add_argument("--sso", action="store_true", help="log in with SSO")
+    p.add_argument("--check", action="store_true",
+                   help="only tell what is missing, without a terminal (exit code 1 when something is)")
     p = sub.add_parser("restart", help="restart the server of a project")
     p.add_argument("project", nargs="?", help="project name (api, work/api) or path")
     p.add_argument("--all", action="store_true", help="restart every server")

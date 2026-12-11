@@ -229,33 +229,5 @@ jobs:
           persist-credentials: false
       - name: Publish server.json
         env:
-          # Keep in step with ci.yml (tests/test_package.py compares them).
-          MCP_PUBLISHER_VERSION: 1.8.9
-          MCP_PUBLISHER_SHA256: 4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8
           VERSION: ${{ needs.release-state.outputs.version }}
-        run: |
-          archive=mcp-publisher_linux_amd64.tar.gz
-          curl -sSfLo "$RUNNER_TEMP/$archive" \
-            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/$archive"
-          echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
-          publisher="$RUNNER_TEMP/mcp-publisher"
-          python3 -I scripts/release_meta.py server-json --output "$RUNNER_TEMP/server.json"
-          entry="https://registry.modelcontextprotocol.io/v0/servers/io.github.kogeler%2Frouseabout/versions/$VERSION"
-          listed() { [ "$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "$entry" || true)" = 200 ]; }
-          # PyPI may take a few minutes to show a new version to the registry: six attempts, a
-          # minute apart. The registry's token lasts five minutes: a new one for each attempt.
-          for attempt in 1 2 3 4 5 6; do
-            if listed; then
-              echo "::notice::io.github.kogeler/rouseabout $VERSION is in the MCP Registry"
-              exit 0
-            fi
-            if timeout 120 "$publisher" login github-oidc \
-                && timeout 120 "$publisher" publish "$RUNNER_TEMP/server.json"; then
-              echo "::notice::published io.github.kogeler/rouseabout $VERSION to the MCP Registry"
-              exit 0
-            fi
-            if [ "$attempt" -lt 6 ]; then sleep 60; fi
-          done
-          echo "::error::the MCP Registry did not take the entry: re-run this job (see the lines above)"
-          exit 1
+        run: python3 -I scripts/ci_tools.py registry publish --version "$VERSION"

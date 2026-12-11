@@ -49,7 +49,7 @@ def checks(cfg: Config, env: dict[str, str], run=subprocess.run, which=shutil.wh
         except (ValueError, AttributeError):
             logged_in = False
         results.append(("ok", "logged in to Claude") if logged_in else
-                       ("error", "not logged in: run `claude` then /login"))
+                       ("error", "not logged in: run `rouseabout login` (or `claude auth login`)"))
         # Claude Code asks once per configuration; projects' servers run with yours, without a terminal.
         if not hub.remote_enabled(cfg.paths.claude_json.parent):
             results.append(("warning", "Remote Control is not enabled in your Claude configuration yet (projects "

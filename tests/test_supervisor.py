@@ -871,8 +871,8 @@ def test_hub_runs_restricted_in_its_own_folder_and_configuration(on_demand, home
     assert paths.hub_settings.stat().st_mode & 0o777 == 0o600
     assert not paths.hub_settings.with_name("hub-probe.json").exists()
     assert ("info", "hub", "hub sessions get these tools only: EndConversation, Read, "
-            "mcp__rouseabout__list_projects, mcp__rouseabout__list_sessions, mcp__rouseabout__start_session, "
-            "mcp__rouseabout__stop_session") in s.rec.records
+            "mcp__rouseabout__list_projects, mcp__rouseabout__list_sessions, mcp__rouseabout__restart_session, "
+            "mcp__rouseabout__start_session, mcp__rouseabout__stop_session") in s.rec.records
     assert call_["tool_search"] == "false"
     # A project's server gets none of it.
     s.open_path(home / "projects" / "alpha")
@@ -1397,6 +1397,109 @@ def test_stop_resolution(on_demand, home, projects):
     assert s.tool_stop("projects/hub", True)["status"] == "stopped"
 
 
+def test_restart_session(on_demand, home, monkeypatch):
+    """restart_session reads the configuration again, then restarts the started projects' servers (all at
+    once): never the hub's, nor, without force, one whose sessions work, nor one started by hand."""
+    s = on_demand()
+    a, b = home / "projects" / "alpha", home / "projects" / "beta"
+    clock = Clock(0.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+        s.now["t"] += seconds
+        s.step()
+
+    tools = hubmod.HubTools(s, sleep=sleep, clock=clock)
+    s.step()
+    assert tools.restart({}) == {"restarted": [], "skipped": [], "next": "nothing was restarted: no project is started"}
+    with pytest.raises(mcp.ToolError, match="hub: the hub is never restarted by a tool: `rouseabout restart hub`"):
+        tools.restart({"project": "hub"})
+    with pytest.raises(mcp.ToolError, match="no running server for alpha"):
+        tools.restart({"project": "alpha"})
+    tools.start({"project": "alpha"})
+    tools.start({"project": "beta"})
+    first = {path: s.children[path].proc for path in (a, b)}
+    working = {a}
+    idle_for = s.idle_for
+    monkeypatch.setattr(s, "idle_for", lambda child, marks=None: None if child.path in working else idle_for(child))
+    config = s.cfg.paths.config_file
+    config.write_text(config.read_text() + '[defaults]\nenv = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = "1000000" }\n')
+    assert tools.restart({}) == {
+        "restarted": [{"project": "beta", "environment": "beta", "status": "running"}],
+        "skipped": [{"project": "alpha",
+                     "reason": "its sessions are working: wait, or use force (it interrupts them)"}],
+        "next": "open sessions reconnect by themselves; the user can also start new ones there"}
+    assert s.children[a].proc is first[a] and s.children[a].restarts == 0
+    assert first[b].poll() is not None and s.children[b].restarts == 1
+    assert ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000") in s.children[b].running_options.env  # read again
+    assert "not restarted: its sessions are working: wait, or use force (it interrupts them)" in (
+        s.rec.messages("alpha"))
+    with pytest.raises(mcp.ToolError, match=r"alpha: its sessions are working: wait, or use force"):
+        tools.restart({"project": "alpha"})
+    assert tools.restart({"project": "alpha", "force": True})["restarted"] == [
+        {"project": "alpha", "environment": "alpha", "status": "running"}]
+    assert first[a].poll() is not None and s.children[a].restarts == 1
+    # An invalid configuration: nothing is restarted.
+    working.clear()
+    good = config.read_text()
+    config.write_text("[discovery]\nroots = 5\n")
+    current = s.children[b].proc
+    with pytest.raises(mcp.ToolError, match="the configuration is invalid, nothing was restarted: discovery\\.roots"):
+        tools.restart({})
+    assert s.children[b].proc is current
+    config.write_text(good)
+    # Not up within START_WAIT: reported as starting (the wall clock stands still here).
+    monkeypatch.setattr(tools, "sleep", lambda seconds: (setattr(clock, "now", clock.now + seconds), s.step()))
+    assert tools.restart({"project": "beta"}) == {
+        "restarted": [{"project": "beta", "environment": "beta", "status": "starting"}], "skipped": [],
+        "next": "some are not up yet: check list_sessions in a moment; open sessions reconnect by themselves"}
+    # A Remote Control started by hand is left alone.
+    s.children[b].external_pid = 4242
+    s.stop_children([s.children[b]])
+    with pytest.raises(mcp.ToolError, match=r"beta: served by a Remote Control started by hand \(pid 4242\): "
+                                            "restart that one yourself"):
+        tools.restart({"project": "beta"})
+    s.children[b].external_pid = None
+    s.shutdown()
+
+
+def test_restart_session_requests(on_demand, home, monkeypatch):
+    """`rouseabout mcp`'s restart_session: one request; each project left alone is a rejection with its
+    path, one that did nothing a rejection with the path asked for (none for every project)."""
+    s = on_demand()
+    a, b = home / "projects" / "alpha", home / "projects" / "beta"
+    s.step()
+    s.open_path(a)
+    s.open_path(b)
+    s.step()
+    first = {path: s.children[path].proc for path in (a, b)}
+    monkeypatch.setattr(s, "idle_for", lambda child, marks=None: None if child.path == a else 0.0)
+    state_file = s.cfg.paths.state_file
+    every = sv.request(state_file, {"action": "restart", "all": True, "tool": True, "force": False})
+    s.step()
+    assert first[b].poll() is not None and s.children[b].proc is not None and s.children[a].proc is first[a]
+    assert [(r["id"], r["path"], r["reason"]) for r in state_of(s)["rejected"]] == [
+        (every, str(a), "its sessions are working: wait, or use force (it interrupts them)")]
+    assert every in state_of(s)["handled"]
+    ask(s, "restart", a, tool=True, force=True)
+    ask(s, "restart", s.cfg.paths.hub_dir, tool=True)
+    ask(s, "restart", home / "projects" / "ghost", tool=True)
+    ask(s, "restart", a, tool="yes")
+    ask(s, "restart", a, tool=True, force="no")
+    s.step()
+    assert first[a].poll() is not None and s.children[a].restarts == 1
+    assert [r["reason"] for r in state_of(s)["rejected"][1:]] == [
+        hubmod.HUB_NOT_RESTARTED, "not started: see list_sessions", "malformed request: tool or force",
+        "malformed request: tool or force"]
+    s.cfg.paths.config_file.write_text("[discovery]\nroots = 5\n")
+    broken = sv.request(state_file, {"action": "restart", "all": True, "tool": True})
+    s.step()
+    assert state_of(s)["rejected"][-1]["id"] == broken and state_of(s)["rejected"][-1]["path"] is None
+    assert state_of(s)["rejected"][-1]["reason"].startswith("the configuration is invalid, nothing was restarted")
+    assert "restart refused: the configuration is invalid" in "\n".join(s.rec.messages())
+    s.shutdown()
+
+
 def test_pause_and_wake(make_sup):
     s = make_sup()
     s.wakeup()
@@ -1776,7 +1879,8 @@ def test_a_project_served_by_hand_in_the_tools_and_requests(on_demand, home, tmp
     assert s.tool_ready(a, 0.0) == "ready"
     ask(s, "restart", a)
     s.step()
-    assert f"not restarted: served by a Remote Control started by hand (pid {FAKE_PID})" in s.rec.messages("alpha")
+    assert (f"not restarted: served by a Remote Control started by hand (pid {FAKE_PID}): restart that one "
+            "yourself") in s.rec.messages("alpha")
     assert s.tool_stop("alpha", False) == {"project": "alpha", "status": "closed",
                                            "note": f"its server was started by hand (pid {FAKE_PID}) and keeps running"}
     assert a not in s.children
@@ -1976,10 +2080,11 @@ def test_the_hub_is_told_what_it_must_never_suggest():
     text = " ".join(hubmod.CLAUDE_MD.split())
     for phrase in ("never offer to stop one", "never stop one the user did not name",
                    'never "the server" or "the service" alone', "you always run",
-                   "you cannot stop yourself or rouseabout", "say nothing about what is on the disk"):
+                   "you cannot stop or restart yourself or rouseabout", "say nothing about what is on the disk"):
         assert phrase in text, phrase
-    stop = next(t for t in hubmod.HubTools(sup=None).tools() if t.name == "stop_session")
-    assert "when the user asks for it" in stop.description
+    for tool in hubmod.HubTools(sup=None).tools():
+        if tool.name in ("stop_session", "restart_session"):
+            assert "when the user asks for it" in tool.description, tool.name
 
 
 def test_list_projects_names_only_what_the_user_can_act_on(on_demand, projects, home):

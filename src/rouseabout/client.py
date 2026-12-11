@@ -51,6 +51,10 @@ rouseabout runs the Claude Code Remote Control servers of the projects on this m
 - `stop_session`: stops the server of one started project, when the user asks for it
   (it closes by itself once idle). Ask before using `force`: it interrupts work in
   progress.
+- `restart_session`: restarts the server of one started project, or of all of them
+  without a project, when the user asks for it (after they changed rouseabout's
+  configuration, for example: it is read again first). Their sessions reconnect by
+  themselves. Ask before using `force`: it interrupts work in progress.
 
 When a project is not trusted, only the user can fix it, in a terminal:
 `rouseabout trust <path>`. A folder the tools do not list is not a project: rouseabout's
@@ -182,20 +186,10 @@ def open_project(cfg: Config, arg: str, timeout: float | None, cwd: Path | None 
             return reason
         if not _handled(current, request_id):
             return None
+        # A handled request lists its project: one missing was closed since (to make room, or by hand).
         project = next((p for p in state_projects(current) if p["path"] == opened.path), None)
-        if project is None:  # a handled request lists its project: closed since (to make room, or by hand)
-            return "closed before it was up"
-        status = project.get("status")
-        if status == "served manually":
-            return project
-        if project.get("settings_changed"):
-            return f"{SETTINGS_CHANGED}: {fix}"
-        if (project.get("last_error_at") or 0) >= asked and status != "running":
-            return str(project.get("last_error"))
-        since = project.get("since")
-        if status == "running" and since and wall() - since >= READY_AFTER:
-            return project
-        return None
+        state = server_state(project, asked, wall(), fix)
+        return project if state == "running" else None if state == "starting" else state
 
     result = wait_state(cfg, timeout, check, clock, sleep)
     if isinstance(result, str):
@@ -227,7 +221,7 @@ def close_project(cfg: Config, state: dict, project: dict, force: bool, clock=ti
 
 
 class LocalTools:
-    """The hub's four tools for the MCP clients of this machine (`rouseabout mcp`, over stdio). They
+    """The hub's tools for the MCP clients of this machine (`rouseabout mcp`, over stdio). They
     act as the CLI does: through the state file and requests, with the rights of whoever runs them.
     `load` reads the configuration, at every call: the server may run for days."""
 
@@ -235,7 +229,8 @@ class LocalTools:
         self.load, self.clock, self.sleep, self.wall = load, clock, sleep, wall
 
     def tools(self) -> list[mcp.Tool]:
-        return hub.tools(*(self._tool(run) for run in (self.projects, self.start, self.sessions, self.stop)))
+        return hub.tools(*(self._tool(run) for run in (self.projects, self.start, self.sessions, self.stop,
+                                                       self.restart)))
 
     def _tool(self, run: Callable[[Config, dict[str, Any]], Any]) -> hub.Run:
         def tool(arguments: dict[str, Any]) -> Any:
@@ -283,3 +278,68 @@ class LocalTools:
             return {"project": name, "status": "closed",
                     "note": f"its server was started by hand (pid {project.get('pid')}) and keeps running"}
         return {"project": name, "status": "stopped"}
+
+    def restart(self, cfg: Config, arguments: dict[str, Any]) -> dict:
+        """As the hub's restart_session, through one request: the supervisor rejects it with its path
+        for each project it left alone, with the path asked for (none: every project) when it did
+        nothing (an invalid configuration, or the one project asked for left alone)."""
+        state = read_state(cfg)
+        name = arguments.get("project")
+        payload: dict[str, Any] = {"action": "restart", "tool": True, "force": arguments.get("force", False)}
+        if name is None:
+            payload["all"] = True
+        else:
+            project = state_project(cfg, state, name, cfg.paths.home, listed_by="list_sessions")
+            if project.get("hub"):
+                raise CliError(f"{name}: {hub.HUB_NOT_RESTARTED}")
+            payload["path"] = project["path"]
+        asked = self.wall()
+        request_id = request(cfg.paths.state_file, payload)
+        poke(state)
+        handled = wait_state(cfg, cfg.supervisor.stop_timeout + 30, lambda s: s if _handled(s, request_id) else None,
+                             self.clock, self.sleep)
+        if handled is None:
+            raise CliError("the supervisor is still at it: check list_sessions in a moment")
+        rejected = [r for r in handled.get("rejected") or [] if isinstance(r, dict) and r.get("id") == request_id]
+        whole = next((r for r in rejected if r.get("path") == payload.get("path")), None)
+        if whole is not None:
+            raise CliError(str(whole.get("reason")) if name is None else f"{name}: {whole.get('reason')}")
+        skipped = {r.get("path"): str(r.get("reason")) for r in rejected}
+        projects = [p for p in state_projects(handled)  # every project, or the one asked for
+                    if not p.get("hub") and p["path"] == payload.get("path", p["path"])]
+        labels = {p["path"]: p.get("label") or p.get("name") for p in projects}
+        targets = [p["path"] for p in projects if p["path"] not in skipped]
+        last: dict[str, dict] = {}
+
+        def states() -> dict[str, str]:
+            return {path: server_state(last.get(path), asked, self.wall()) for path in targets}
+
+        def check(current: dict):
+            last.clear()
+            last.update((p["path"], p) for p in state_projects(current))
+            now = states()
+            return None if "starting" in now.values() else now
+
+        final = wait_state(cfg, hub.START_WAIT, check, self.clock, self.sleep) or states()
+        servers = [{"project": labels[path], "environment": (last.get(path) or {}).get("environment"),
+                    "status": final[path]} for path in targets]
+        return hub.restarted(servers, [{"project": labels.get(path) or Path(str(path)).name, "reason": reason}
+                                       for path, reason in skipped.items()])
+
+
+def server_state(project: dict | None, asked: float, now: float,
+                 fix: str = "stop it with force, then start it again") -> str:
+    """A server asked to start (or restart) at `asked`, as its state-file entry shows it: "running" once
+    up for READY_AFTER (or served by a Remote Control started by hand), "starting", or what went
+    wrong since. `fix`: what to do about a server whose settings file changed."""
+    if project is None:
+        return "closed before it was up"
+    status = project.get("status")
+    if status == "served manually":
+        return "running"
+    if project.get("settings_changed"):
+        return f"{SETTINGS_CHANGED}: {fix}"
+    if (project.get("last_error_at") or 0) >= asked and status != "running":
+        return str(project.get("last_error"))
+    since = project.get("since")
+    return "running" if status == "running" and since and now - since >= READY_AFTER else "starting"

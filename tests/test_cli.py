@@ -772,6 +772,76 @@ def test_local_list_and_stop_sessions(env, demand, kills):
     assert use(tools, "stop_session", project="web") == "error: cannot close web: its sessions are working"
 
 
+def test_local_restart_session(env, demand, kills):
+    from rouseabout.config import default_state_file
+    state_file = default_state_file(env)
+    working = "its sessions are working: wait, or use force (it interrupts them)"
+    web = project(demand["web"], "web", environment="work/web")
+    api = project(demand["api"], "work/api", environment="work/api")
+    demand_state(env, [HUB, web, api])
+    tools, _ = local(env)
+    assert use(tools, "restart_session", project="hub") == f"error: hub: {hub.HUB_NOT_RESTARTED}"
+    assert use(tools, "restart_session", project="nope") == "error: unknown project: nope (see list_sessions)"
+    assert kills == []
+
+    def every(sup):  # web restarted, api left alone, and one that closed meanwhile
+        sent = sup.request()
+        demand_state(env, [HUB, {**web, "since": sup.now - 5}, api], handled=[sent["id"]], rejected=[
+            {"id": "older", "path": None, "reason": "x"},
+            {"id": sent["id"], "path": str(demand["api"]), "reason": working},
+            {"id": sent["id"], "path": "/gone/old", "reason": "not started: see list_sessions"}])
+
+    tools, _ = local(env, every)
+    assert use(tools, "restart_session") == {
+        "restarted": [{"project": "web", "environment": "work/web", "status": "running"}],
+        "skipped": [{"project": "work/api", "reason": working}, {"project": "old", "reason": "not started: see "
+                                                                                        "list_sessions"}],
+        "next": "open sessions reconnect by themselves; the user can also start new ones there"}
+    assert queued(state_file) == [{"action": "restart", "tool": True, "force": False, "all": True}]
+    assert kills[-1] == (4242, signal.SIGUSR1)
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+
+    def later(sup):  # handled, then the server goes away, or fails to start
+        sent = sup.request()
+        if sup.calls == 1:
+            demand_state(env, [HUB, {**web, "since": None, "status": "pending"},
+                               {**api, "since": None, "status": "pending"}], handled=[sent["id"]])
+        else:
+            demand_state(env, [HUB, {**api, "since": None, "status": "pending", "last_error": "no claude",
+                                     "last_error_at": sup.now}], handled=[sent["id"]])
+
+    tools, _ = local(env, later)
+    assert use(tools, "restart_session", force=True)["restarted"] == [
+        {"project": "web", "environment": None, "status": "closed before it was up"},
+        {"project": "work/api", "environment": "work/api", "status": "no claude"}]
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+
+    demand_state(env, [HUB, web])
+    tools, sup = local(env, lambda s: demand_state(env, [HUB, {**web, "since": s.now}], handled=[s.request()["id"]]))
+    assert use(tools, "restart_session", project="web", force=True) == {  # never up for 3 s here
+        "restarted": [{"project": "web", "environment": "work/web", "status": "starting"}], "skipped": [],
+        "next": "some are not up yet: check list_sessions in a moment; open sessions reconnect by themselves"}
+    assert queued(state_file) == [{"action": "restart", "tool": True, "force": True, "path": str(demand["web"])}]
+    assert sup.now - 1000.0 >= hub.START_WAIT
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+
+    def refused(reason, path):
+        return lambda s: demand_state(env, [HUB, web], handled=[s.request()["id"]],
+                                      rejected=[{"id": s.request()["id"], "path": path, "reason": reason}])
+
+    assert use(local(env, refused(working, str(demand["web"])))[0], "restart_session", project="web") == (
+        f"error: web: {working}")
+    assert use(local(env, refused("the configuration is invalid, nothing was restarted: x", None))[0],
+               "restart_session") == "error: the configuration is invalid, nothing was restarted: x"
+    tools, sup = local(env)  # never handled
+    assert use(tools, "restart_session", project="web") == (
+        "error: the supervisor is still at it: check list_sessions in a moment")
+    assert sup.now - 1000.0 >= cli.load_config(None, env).supervisor.stop_timeout + 30
+
+
 def messages_bytes(messages):
     return b"".join(json.dumps(m).encode() + b"\n" for m in messages)
 
@@ -968,7 +1038,10 @@ def test_login(env, kills, tmp_path, projects, claude):
 
     def run(argv, **kwargs):
         import subprocess
-        assert kwargs["env"]["CLAUDE_CONFIG_DIR"] == str(config_dir) and kwargs["env"]["HOME"] == env["HOME"]
+        assert kwargs["env"]["HOME"] == env["HOME"]
+        if "CLAUDE_CONFIG_DIR" not in kwargs["env"]:  # your own configuration: logged in
+            return subprocess.CompletedProcess(argv, 0, '{"loggedIn": true}', "")
+        assert kwargs["env"]["CLAUDE_CONFIG_DIR"] == str(config_dir)
         if argv[1:3] == ["auth", "login"]:
             run.logins.append(argv[3:])
             status["loggedIn"] = True
@@ -985,9 +1058,11 @@ def test_login(env, kills, tmp_path, projects, claude):
 
     code, text = login(env, run, True, "--sso", enable=enable)
     assert code == 0 and run.logins == [["--sso"]]
-    assert text.splitlines()[-6:] == ["the hub is logged in", "enabling Remote Control for the hub (Claude Code "
+    assert text.splitlines()[-9:] == ["the hub is logged in", "enabling Remote Control for the hub (Claude Code "
                                       "asks once)", "Remote Control is enabled for the hub", "",
-                                      "Step 2/2: Remote Control in your own Claude configuration",
+                                      "Step 2/3: your own Claude login (your projects' servers use it)",
+                                      "  already logged in", "",
+                                      "Step 3/3: Remote Control in your own Claude configuration",
                                       "  already enabled"]
     command, folder, used = enabled[0]
     assert folder == cfg.paths.hub_dir and used == str(config_dir)
@@ -997,9 +1072,10 @@ def test_login(env, kills, tmp_path, projects, claude):
     hub_entry = {"name": "hub", "path": str(cfg.paths.hub_dir), "hub": True, "pid": None, "status": "login required"}
     write_state(env, [hub_entry], pid=4242)
     code, text = login(env, run, True, enable=enable)
-    done = ["Step 1/2: the hub, with a Claude configuration of its own",
+    done = ["Step 1/3: the hub, with a Claude configuration of its own",
             f"the hub is already logged in to Claude ({config_dir})", "",
-            "Step 2/2: Remote Control in your own Claude configuration", "  already enabled"]
+            "Step 2/3: your own Claude login (your projects' servers use it)", "  already logged in", "",
+            "Step 3/3: Remote Control in your own Claude configuration", "  already enabled"]
     assert text.splitlines() == [*done, "hub restarting"]
     assert kills == [(4242, signal.SIGUSR1)] and len(run.logins) == 1 and len(enabled) == 1
     assert queued(cfg.paths.state_file) == [{"action": "restart", "path": str(cfg.paths.hub_dir)}]
@@ -1049,6 +1125,64 @@ def test_login(env, kills, tmp_path, projects, claude):
     claude.unlink()
     code, text = login(env, missing, True)
     assert code == 1 and text.startswith("error: Claude Code (claude) not found in /usr/bin, /bin, ")
+
+
+def test_login_logs_you_in_too(env, projects, tmp_path, claude):
+    """Projects' servers run with your own Claude login: login checks it, and logs you in when needed."""
+    cfg = cli.load_config(None, env)
+    cfg.paths.hub_config_dir.mkdir(parents=True)
+    (cfg.paths.hub_config_dir / ".claude.json").write_text('{"remoteDialogSeen": true}')
+    own = {"loggedIn": False}
+    logins = []
+
+    def run(argv, **kwargs):
+        import subprocess
+        if kwargs["env"].get("CLAUDE_CONFIG_DIR") == str(cfg.paths.hub_config_dir):
+            return subprocess.CompletedProcess(argv, 0, '{"loggedIn": true}', "")
+        assert "ROUSEABOUT_MCP_TOKEN" not in kwargs["env"]
+        if argv[1:3] == ["auth", "login"]:
+            logins.append(argv[3:])
+            own["loggedIn"] = run.works
+        return subprocess.CompletedProcess(argv, 0, json.dumps(own), "")
+
+    run.works = True
+    code, text = login(env, run, True, "--sso")
+    assert code == 0 and logins == [["--sso"]]
+    assert "  you are not logged in to Claude: logging you in (claude auth login)\n  logged in\n" in text
+    own["loggedIn"], run.works = False, False
+    assert login(env, run, True) == (1, "error: you are still not logged in to Claude: run `claude auth login`, "
+                                        "then rouseabout login again")
+
+    def missing(argv, **kwargs):
+        if argv[1:3] == ["auth", "login"]:
+            raise FileNotFoundError("gone")
+        return run(argv, **kwargs)
+
+    assert login(env, missing, True) == (1, f"error: cannot run {claude}: gone")
+
+
+def test_login_check(env, projects, claude):
+    """Without a terminal: what login would still have to do (the installer asks before it starts the hub)."""
+    cfg = cli.load_config(None, env)
+    status = {"hub": False, "own": True}
+
+    def run(argv, **kwargs):
+        import subprocess
+        whose = "hub" if kwargs["env"].get("CLAUDE_CONFIG_DIR") == str(cfg.paths.hub_config_dir) else "own"
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"loggedIn": status[whose]}), "")
+
+    assert login(env, run, False, "--check") == (1, "missing: the hub's Claude login\n"
+                                                    "missing: Remote Control for the hub\n"
+                                                    "ok: your own Claude login (projects use it)\n"
+                                                    "ok: Remote Control in your own Claude configuration\n"
+                                                    "run `rouseabout login` in a terminal\n")
+    status["hub"] = True
+    cfg.paths.hub_config_dir.mkdir(parents=True)
+    (cfg.paths.hub_config_dir / ".claude.json").write_text('{"remoteDialogSeen": true}')
+    assert login(env, run, False, "--check")[0] == 0
+    claude.unlink()
+    code, text = login(env, run, False, "--check")
+    assert code == 1 and text.startswith("missing: Claude Code (claude) not found in ")
 
 
 def test_login_writes_the_hub_files_under_their_lock(env, tmp_path, projects, claude):

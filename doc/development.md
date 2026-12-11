@@ -3,9 +3,10 @@
 ## Rules
 
 - The runtime uses the Python standard library only (Python 3.11+).
-- Every change comes with tests; coverage stays at 100% of lines and branches.
+- Every change comes with tests; coverage stays at 100% of lines and branches (of `src/rouseabout` and `install.py`, measured by the podman harness over the whole suite).
 - Tests never start a real `claude`: use the fake executable from `tests/conftest.py`.
-- `install.sh` is POSIX sh (it must run under dash), passes `shellcheck --shell=sh`, and stays at 100% line coverage (kcov, in CI).
+- On your machine only the tests of the Python code run. A test that starts the fake `claude` as real processes (servers, sessions, PIDs, signals, process tracking) is marked `system` by `tests/conftest.py` (any test using the `fake_claude` fixture, and `tests/test_tracking.py`) and runs in the podman harness only.
+- `install.py` is one file, run as `curl ... | python3 -`: the Python standard library only, Python 3.11+, everything from `main()` on its last line (a truncated download does nothing).
 - Repository content is in English. Every file that can hold a comment starts with the license header:
 
   ```
@@ -18,18 +19,26 @@
 ## Set up and check
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install --require-hashes --only-binary :all: -r requirements/dev.txt   # exact versions, by hash
-.venv/bin/pip install --no-build-isolation --no-deps -e .
-
-.venv/bin/ruff check src tests scripts
-PYTHONSAFEPATH=1 .venv/bin/coverage run -m pytest && .venv/bin/coverage report     # 100% lines and branches
-ROUSEABOUT_INTEGRATION=1 .venv/bin/pytest tests/test_install_script.py             # a full install.sh run
-shellcheck --shell=sh install.sh
-# install.sh line coverage (checked in CI):
-mkdir -p coverage && INSTALL_SH_RUNNER="kcov --include-path=$PWD/install.sh $PWD/coverage/install-sh" \
-  ROUSEABOUT_INTEGRATION=1 .venv/bin/pytest tests/test_install_script.py
+make venv          # .venv: requirements/dev.txt (exact versions, by hash), rouseabout in editable mode
+make lint          # ruff
+make test          # the tests of the Python code (seconds; the process tests are skipped here)
+make test-system   # the podman harness: everything else, on Ubuntu 26.04 and Debian 13
+make help          # every target
 ```
+
+Without make: `.venv/bin/ruff check src tests scripts install.py` and `PYTHONSAFEPATH=1 .venv/bin/pytest`.
+
+## The podman harness
+
+`make test-system` (`scripts/test_system.py`) runs what starts real processes in throwaway containers, never on your machine: systemd as PID 1, a user whose systemd user manager runs (lingering), no network, a fresh container per suite and distribution (`DISTROS="ubuntu-26.04 debian-13"`, `SUITES="pytest standalone installer"`):
+
+| Suite | What |
+| --- | --- |
+| `pytest` | The whole test suite with the `system` tests (`ROUSEABOUT_SYSTEM_TESTS=1`), and the 100% coverage gate |
+| `standalone` | `scripts/smoke_standalone.py --systemd --service` on the executable: the real user service of the container's user |
+| `installer` | `tests/system/installer_scenario.py`: the README's command (`curl ... \| python3 -`) end to end, in a pseudo-terminal that answers Claude Code's questions (a fake `claude`, `tests/system/fake_claude.py`) and without one: install, nothing to do, downgrade to a pinned older release, upgrade, `--no-service`, a release whose checksum does not match, one that does not exist, a hub logged out, a uv installation, an `install.sh` one, uninstall, purge |
+
+The images (`localhost/rouseabout-system-test:<distro>`, from `tests/system/Containerfile`) are built on base images pinned by digest, with the tools of `requirements/dev.txt`; building them needs the network, running the suites does not. The older release of the installer suite is downloaded once into `.cache/` and checked against its pinned SHA-256. The repository, the executable and the releases go into the containers by `tar` (as the test user: a mount would keep your files' owner and modes). `make standalone` builds the executable the harness needs when `dist/` has none; `make system-images-clean` removes these images, and only these (the image store may be shared). Rootless podman works (the user manager needs `pam_permit` for its account check, set in the image); CI runs root podman. `--keep` (of `scripts/test_system.py`) keeps the containers to look inside.
 
 `tests/test_tracking.py` runs real processes (never a real `claude`) to check that nothing a server starts escapes the supervisor: the fake `claude` (`FAKE_SESSION=command`) starts a session that runs a command in a process session of its own, leaves a process in the background and keeps a helper, as Claude Code does. Made-up `/proc` entries that carry rouseabout's marks use pids above any real one (`conftest.FAKE_PID`), so that code stopping marked processes can never hit a real process.
 
@@ -37,7 +46,7 @@ mkdir -p coverage && INSTALL_SH_RUNNER="kcov --include-path=$PWD/install.sh $PWD
 
 Every Python package used to build, develop or test comes from `requirements/*.txt`: exact versions with their hashes, installed with `--require-hashes --only-binary :all:` (wheels only, so no setup code runs at install time).
 
-- `build.txt`: the build backend, used by `install.sh`. Keep `[build-system] requires` in `pyproject.toml` on the same hatchling version.
+- `build.txt`: the build backend, which CI builds the packages with. Keep `[build-system] requires` in `pyproject.toml` on the same hatchling version.
 - `dev.txt`: `build.txt` plus the test and lint tools. `ci.txt`: `dev.txt` plus uv and pip-audit.
 - `standalone.txt`: PyInstaller, which builds the standalone executables (Python 3.14 only).
 
@@ -58,10 +67,8 @@ git diff requirements/   # review every new package and version before committin
 The wheel and the sdist that go to PyPI, built with the pinned build backend alone:
 
 ```bash
-python3 -m venv /tmp/pkg-venv
-/tmp/pkg-venv/bin/pip install --require-hashes --only-binary :all: -r requirements/build.txt
-/tmp/pkg-venv/bin/python -m hatchling build -d dist/python         # rouseabout-X.Y.Z{-py3-none-any.whl,.tar.gz}
-python3 -I scripts/smoke_package.py dist/python --build-python /tmp/pkg-venv/bin/python
+make package         # .venv-build (requirements/build.txt only), then dist/python/rouseabout-X.Y.Z{-py3-none-any.whl,.tar.gz}
+make smoke-package   # the checks below
 ```
 
 (A folder of their own: the smoke test wants the two files alone, and `dist/` also takes the standalone executable.)
@@ -71,13 +78,13 @@ The sdist holds what `[tool.hatch.build.targets.sdist]` lists (sources, tests, s
 ## The standalone executable
 
 ```bash
-python3.14 -m venv /tmp/build-venv
-/tmp/build-venv/bin/pip install --require-hashes --only-binary :all: -r requirements/standalone.txt
-/tmp/build-venv/bin/python -I scripts/build_standalone.py        # dist/rouseabout-linux-<arch>
-python3 -I scripts/smoke_standalone.py dist/rouseabout-linux-amd64 --version "$(cat .version)" --systemd
+make standalone        # dist/rouseabout-linux-<arch>, built in a container
+make test-standalone   # its smoke test, in the podman harness
 ```
 
-The smoke test runs the executable with a fake `claude`, in a temporary home folder: in the foreground (the hub, `open`, `close` refused while a session runs a command and forced, a server killed alone with its session and that session's command, the supervisor killed outright, a second supervisor), through the hub's MCP tools and the same tools over stdio (`rouseabout mcp`), and (`--systemd`) as a transient notify unit with a watchdog, including its main process killed. Its `--service` mode installs the real `rouseabout.service` and is meant for CI machines only.
+`make standalone` builds in a container (`tests/system/Containerfile.build`: Python 3.14 on Debian 12, glibc 2.36, PyInstaller from `requirements/standalone.txt` by hash), as CI builds on Ubuntu 24.04: an executable built against a newer glibc than a system has does not start there (Debian 13 has 2.41), and the harness would test one no release looks like.
+
+The smoke test runs the executable with a fake `claude`, in a temporary home folder: in the foreground (the hub, `open`, `close` refused while a session runs a command and forced, a server killed alone with its session and that session's command, the supervisor killed outright, a second supervisor), through the hub's MCP tools and the same tools over stdio (`rouseabout mcp`), and (`--systemd`) as a transient notify unit with a watchdog, including its main process killed. Its `--service` mode installs the real `rouseabout.service`: it runs only in the harness's containers (`ROUSEABOUT_THROWAWAY_MACHINE=1`).
 
 ## Releases
 
@@ -96,13 +103,13 @@ Every push to `main` looks at what is published of `.version` (the GitHub releas
 - Fix the cause, then re-run the failed job, or push the fix: the next run takes up where this one stopped. Nothing is published twice.
 - Before the GitHub release goes public, nothing is public (a draft left behind is replaced).
 - PyPI gets the files of the GitHub release, checked against its `SHA256SUMS.txt`, also when the release was made by an earlier run.
-- MCP Registry: right after PyPI, the registry may not see the new version yet; the job tries for about five minutes. A fix to the entry itself (`scripts/release_meta.py`) is published for the same version by the push that carries it. By hand: `python3 -I scripts/release_meta.py server-json --output server.json`, then `mcp-publisher login github` and `mcp-publisher publish server.json` (the version of the tool is pinned in the workflows).
+- MCP Registry: right after PyPI, the registry may not see the new version yet; the job tries for about five minutes. A fix to the entry itself (`scripts/release_meta.py`) is published for the same version by the push that carries it. By hand: `python3 -I scripts/release_meta.py server-json --output server.json`, then, with the pinned tool (`python3 -I scripts/ci_tools.py fetch mcp-publisher` prints its path), `mcp-publisher login github` and `mcp-publisher publish server.json`.
 
 Afterwards check the release (`gh release download vX.Y.Z` and `sha256sum -c SHA256SUMS.txt`), the PyPI files and their attestations, `uv tool install rouseabout==X.Y.Z` in a clean environment, and the registry: `https://registry.modelcontextprotocol.io/v0/servers/io.github.kogeler%2Frouseabout/versions/X.Y.Z`.
 
 ## CI
 
-Branch protection needs one required check: `CI result`. It fails unless every CI job succeeded, so renamed or added jobs need no settings change. Actions are pinned to commit SHAs, downloaded tools (gitleaks, actionlint, mcp-publisher) to a SHA-256 in the workflow, Python packages to hashes; checkouts keep no credentials, and only the jobs that publish releases get a write token (PyPI and the MCP Registry: an OIDC token, nothing stored). The `Python package` job builds the wheel and the sdist that the release publishes, smoke-tests them and validates the MCP Registry entry.
+Branch protection needs one required check: `CI result`. It fails unless every CI job succeeded, so renamed or added jobs need no settings change. Actions are pinned to commit SHAs, downloaded tools (gitleaks, actionlint, mcp-publisher) to a version and a SHA-256 in one table (`scripts/ci_tools.py`, which also runs the MCP Registry steps), Python packages to hashes; checkouts keep no credentials, and only the jobs that publish releases get a write token (PyPI and the MCP Registry: an OIDC token, nothing stored). The workflows hold what is GitHub's own (artifacts, releases, tokens); the steps themselves are `make` targets and scripts that run the same way here (`make lint test`, `make actionlint`, `make standalone-native`, `make smoke-package`). The `Tests` jobs run the tests of the Python code on Python 3.11 to 3.14; the `System` jobs run the podman harness on Ubuntu 26.04 and Debian 13, amd64 and arm64, with the executables of the `Standalone` jobs (a pull request's candidate is published only once they pass). The `Python package` job builds the wheel and the sdist that the release publishes, smoke-tests them and validates the MCP Registry entry.
 
 ## Visual assets
 

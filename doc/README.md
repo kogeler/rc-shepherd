@@ -4,9 +4,9 @@ rouseabout keeps one Claude Code Remote Control environment, the hub, always ava
 
 ## Use it
 
-1. [Installation](installation.md): `install.sh`, the standalone executable, the service, uninstalling, where files go.
+1. [Installation](installation.md): the one-command installer, PyPI, the standalone executable, the service, uninstalling, where files go.
 2. [Getting started](getting-started.md): logging in, choosing project roots, trusting projects, the first session from the phone.
-3. [The hub](hub.md): its four tools, how it is locked down, its lifecycle, started projects.
+3. [The hub](hub.md): its tools, how it is locked down, its lifecycle, started projects.
 4. [Configuration](configuration.md): every key of `config.toml`.
 5. [Commands](commands.md): the command line and its exit codes.
 6. [Troubleshooting](troubleshooting.md): `doctor`, common problems and their fixes, limitations.

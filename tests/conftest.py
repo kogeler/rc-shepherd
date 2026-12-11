@@ -48,7 +48,8 @@ if sys.argv[1:2] == ["-p"]:  # the hub's tool probe: tools, less the ones its se
     deny = json.load(open(sys.argv[sys.argv.index("--settings") + 1]))["permissions"]["deny"]
     tools = os.environ.get("FAKE_TOOLS", "Bash,Read,SendMessage,EndConversation,Ghost,mcp__other__x,"
                            "mcp__rouseabout__list_projects,mcp__rouseabout__start_session,"
-                           "mcp__rouseabout__list_sessions,mcp__rouseabout__stop_session").split(",")
+                           "mcp__rouseabout__list_sessions,mcp__rouseabout__stop_session,"
+                           "mcp__rouseabout__restart_session").split(",")
     keep = os.environ.get("FAKE_UNDENIABLE", "").split(",")
     print(json.dumps({{"type": "system", "subtype": "session_state_changed"}}))
     print("not json")
@@ -81,6 +82,27 @@ if mode == "ignore":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(60)
 """
+
+
+# Tests that start the fake claude as real processes (servers, sessions, what they start: PIDs,
+# signals, process tracking) run in the podman harness only (make test-system, which sets this):
+# on a workstation, only the tests of the Python code itself run.
+SYSTEM_TESTS = os.environ.get("ROUSEABOUT_SYSTEM_TESTS") == "1"
+SYSTEM_MODULES = ("test_tracking",)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "system: starts the fake claude as real processes; runs in the podman "
+                                       "harness (make test-system)")
+
+
+def pytest_collection_modifyitems(config, items):
+    skip = pytest.mark.skip(reason="starts real processes: runs in the podman harness (make test-system)")
+    for item in items:
+        if "fake_claude" in getattr(item, "fixturenames", ()) or item.module.__name__ in SYSTEM_MODULES:
+            item.add_marker(pytest.mark.system)
+            if not SYSTEM_TESTS:
+                item.add_marker(skip)
 
 
 class Clock:

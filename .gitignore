@@ -11,3 +11,5 @@ build/
 coverage/
 
 tmp/
+.cache/
+.venv-*/

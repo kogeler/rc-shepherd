@@ -5,7 +5,7 @@
 Master sessions start projects' servers, track them and stop them. rouseabout owns
 everything they run with: a read-only working folder (CLAUDE.md, .mcp.json), a settings
 file that denies every built-in tool (no shell, no file access, no web) and allows only
-the four tools below, and a Claude configuration folder of their own (CLAUDE_CONFIG_DIR)
+the MCP tools below, and a Claude configuration folder of their own (CLAUDE_CONFIG_DIR)
 holding nothing but their login and the trust of that folder: none of the user's
 settings, hooks, plugins or MCP servers.
 """
@@ -42,8 +42,11 @@ REAP_WAIT = 5.0  # seconds claude gets to stop after Ctrl+C
 LOCK_NAME = "hub.lock"  # in the hub's data folder: who may write its files now
 SERVER = "rouseabout"  # the MCP server's name in .mcp.json and in permission rules
 URL_VAR, TOKEN_VAR = "ROUSEABOUT_MCP_URL", "ROUSEABOUT_MCP_TOKEN"
-TOOL_NAMES = ("list_projects", "start_session", "list_sessions", "stop_session")
+TOOL_NAMES = ("list_projects", "start_session", "list_sessions", "stop_session", "restart_session")
 Run = Callable[[dict[str, Any]], Any]  # what a tool runs, given its checked arguments
+# Its server serves the very sessions that would ask (and rouseabout mcp has no business with it).
+HUB_NOT_RESTARTED = ("the hub is never restarted by a tool: `rouseabout restart hub` in a terminal on this "
+                     "machine does it")
 # Denied whatever the probe below reports (some exist only in some versions or setups).
 DENIED_TOOLS = ("Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
                 "Agent", "Task", "SendMessage", "ListAgents", "Workflow", "Skill", "CronCreate",
@@ -90,11 +93,15 @@ return.
   when a started one closes by itself.
 - `stop_session`: stops the server of one started project, when the user asks for it.
   Ask before using `force`: it interrupts work in progress.
+- `restart_session`: restarts the server of one started project, or of all of them without
+  a project, when the user asks for it (after they changed rouseabout's configuration, for
+  example: it is read again first). Their sessions reconnect by themselves. Ask before using
+  `force`: it interrupts work in progress.
 
 A started project closes by itself once it is idle: never offer to stop one, and never
 stop one the user did not name. Call it "the server of <project>", never "the server" or
-"the service" alone. You are the hub: you always run, you cannot stop yourself or
-rouseabout, and nothing here ever requires it.
+"the service" alone. You are the hub: you always run, you cannot stop or restart yourself
+or rouseabout, and nothing here ever requires it.
 
 When a project is not trusted, only the user can fix it, in a terminal on this machine:
 `rouseabout trust <path>`. A folder the tools do not list is not a project: the user's
@@ -110,7 +117,7 @@ class HubError(Exception):
 
 
 def mcp_tools() -> list[str]:
-    """The four tools, as Claude Code names them."""
+    """The MCP tools, as Claude Code names them."""
     return [f"mcp__{SERVER}__{name}" for name in TOOL_NAMES]
 
 
@@ -336,9 +343,14 @@ def prepare(paths: Paths) -> list[str]:
 
 def logged_in(claude_bin: str, config_dir: Path, env: dict[str, str], run=subprocess.run) -> bool | None:
     """Whether the master's configuration holds a Claude login; None when it cannot be told."""
+    return claude_logged_in(claude_bin, {**env, "CLAUDE_CONFIG_DIR": str(config_dir)}, run)
+
+
+def claude_logged_in(claude_bin: str, env: dict[str, str], run=subprocess.run) -> bool | None:
+    """Whether the Claude configuration `env` selects holds a login; None when it cannot be told."""
     try:
-        result = run([claude_bin, "auth", "status"], env={**env, "CLAUDE_CONFIG_DIR": str(config_dir)},
-                     capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        result = run([claude_bin, "auth", "status"], env=env, capture_output=True, text=True, timeout=20,
+                     stdin=subprocess.DEVNULL)
         return json.loads(result.stdout).get("loggedIn") is True
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
         return None
@@ -457,8 +469,9 @@ def _reap(pid: int) -> None:
         os.waitpid(pid, 0)
 
 
-def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_session: Run) -> list[Tool]:
-    """The four tools (TOOL_NAMES): the hub's MCP server runs them in the supervisor (HubTools),
+def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_session: Run,
+          restart_session: Run) -> list[Tool]:
+    """The tools (TOOL_NAMES): the hub's MCP server runs them in the supervisor (HubTools),
     `rouseabout mcp` through the supervisor's state file and requests (client.LocalTools)."""
     project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
     mode = {"permission_mode": {
@@ -478,6 +491,14 @@ def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_sessi
              "itself once idle). force also stops it while its sessions work (interrupting them).",
              {**project, "force": {"type": "boolean", "description": "stop even while sessions work"}},
              ("project",), stop_session),
+        Tool("restart_session", "Restart the server of a started project, or of every started project when no "
+             "project is given, when the user asks for it. rouseabout reads its configuration again first, so a "
+             "change to it applies; the hub itself is never restarted. Open sessions reconnect by themselves. "
+             "force also restarts a server while its sessions work (interrupting them).",
+             {"project": {"type": "string", "description": "a name from list_sessions; leave it out to restart "
+                                                           "every started project"},
+              "force": {"type": "boolean", "description": "restart even while sessions work"}},
+             (), restart_session),
     ]
 
 
@@ -493,6 +514,18 @@ def still_starting(project: str, environment: str | None) -> dict[str, Any]:
             "next": "not up yet: check list_sessions in a moment"}
 
 
+def restarted(servers: list[dict[str, Any]], skipped: list[dict[str, Any]]) -> dict[str, Any]:
+    """What restart_session returns: each server restarted ({project, environment, status}: "running",
+    "starting" when not up after START_WAIT, or what went wrong), and the ones left alone, with why."""
+    if not servers:
+        after = "nothing was restarted" + ("" if skipped else ": no project is started")
+    elif any(s["status"] == "starting" for s in servers):
+        after = "some are not up yet: check list_sessions in a moment; open sessions reconnect by themselves"
+    else:
+        after = "open sessions reconnect by themselves; the user can also start new ones there"
+    return {"restarted": servers, "skipped": skipped, "next": after}
+
+
 class HubTools:
     """The MCP tools, run against a Supervisor (through its loop: see Supervisor.submit)."""
 
@@ -502,7 +535,23 @@ class HubTools:
     def tools(self) -> list[Tool]:
         sup = self.sup
         return tools(lambda a: sup.submit(sup.tool_projects), self.start, lambda a: sup.submit(sup.tool_sessions),
-                     lambda a: sup.submit(lambda: sup.tool_stop(a["project"], a.get("force", False))))
+                     lambda a: sup.submit(lambda: sup.tool_stop(a["project"], a.get("force", False))),
+                     self.restart)
+
+    def restart(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        done = self.sup.submit(lambda: self.sup.tool_restart(arguments.get("project"), arguments.get("force", False)))
+        deadline = self.clock() + START_WAIT
+        states = {server["path"]: "starting" for server in done["restarted"]}
+        while True:
+            for path in [p for p, state in states.items() if state == "starting"]:
+                states[path] = self.sup.submit(lambda path=path: self.sup.tool_ready(path, done["asked"]))
+            if "starting" not in states.values() or self.clock() >= deadline:
+                break
+            self.sleep(POLL)
+        servers = [{"project": s["project"], "environment": s["environment"],
+                    "status": "running" if states[s["path"]] == "ready" else states[s["path"]]}
+                   for s in done["restarted"]]
+        return restarted(servers, done["skipped"])
 
     def start(self, arguments: dict[str, Any]) -> dict[str, Any]:
         opened = self.sup.submit(lambda: self.sup.tool_open(arguments["project"], arguments.get("permission_mode")))

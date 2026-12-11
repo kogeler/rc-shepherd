@@ -46,49 +46,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: |
-          pip install --require-hashes --only-binary :all: -r requirements/dev.txt
-          pip install --no-build-isolation --no-deps -e .
-      - run: ruff check --output-format=github src tests scripts
-      - run: coverage run -m pytest
-        env:
-          PYTHONSAFEPATH: "1"
-      - run: coverage report
-
-  install:
-    name: install.sh
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.14"
-      - run: shellcheck --shell=sh install.sh
-      - run: sudo apt-get update -q && sudo apt-get install -y -q kcov dash
-      - run: |
-          pip install --require-hashes --only-binary :all: -r requirements/ci.txt
-          pip install --no-build-isolation --no-deps -e .
-      # Every install.sh run happens under kcov; a second pass runs the same tests under dash.
-      - run: mkdir -p coverage && python -m pytest tests/test_install_script.py
-        env:
-          ROUSEABOUT_INTEGRATION: "1"
-          INSTALL_SH_RUNNER: >-
-            kcov --include-path=${{ github.workspace }}/install.sh ${{ github.workspace }}/coverage/install-sh
-      - name: install.sh line coverage must stay at 100%
-        shell: python
-        run: |
-          import glob, sys, xml.etree.ElementTree as ET
-          report = ET.parse(glob.glob("coverage/install-sh/install.sh.*/cov.xml")[0]).getroot()
-          classes = [c for c in report.iter("class") if c.get("filename", "").endswith("/install.sh")]
-          missed = [line.get("number") for c in classes for line in c.iter("line") if line.get("hits") == "0"]
-          print(f"install.sh measured: {bool(classes)}, missed lines: {missed or 'none'}")
-          sys.exit(1 if missed or not classes else 0)
-      - run: python -m pytest tests/test_install_script.py
-        env:
-          ROUSEABOUT_INTEGRATION: "1"
+      # The tests of the Python code. The ones that start the fake claude as real processes, and
+      # the 100% coverage gate, run in the podman harness (the system job).
+      - run: make lint test PY=python
 
   security:
     name: Secrets and vulnerable packages
@@ -100,15 +60,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: gitleaks (full history)
-        env:
-          GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-        run: |
-          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
-          echo "$GITLEAKS_SHA256  $archive" | sha256sum -c -
-          tar xzf "$archive" gitleaks
-          ./gitleaks git --redact --verbose --exit-code 1 .
+        run: '"$(python3 -I scripts/ci_tools.py fetch gitleaks)" git --redact --verbose --exit-code 1 .'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
@@ -130,16 +82,7 @@ jobs:
         with:
           persist-credentials: false
       # Also runs shellcheck on every run: block (shellcheck comes with the runner image).
-      - name: actionlint
-        env:
-          ACTIONLINT_VERSION: 1.7.12
-          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-        run: |
-          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -sSfLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$archive"
-          echo "$ACTIONLINT_SHA256  $archive" | sha256sum -c -
-          tar xzf "$archive" actionlint
-          ./actionlint -color
+      - run: make actionlint
 
   dependency-review:
     name: Dependency review
@@ -289,23 +232,13 @@ jobs:
         env:
           # Empty unless this pull request publishes a candidate.
           ROUSEABOUT_BUILD_VERSION: ${{ needs.version.outputs.candidate }}
-        run: |
-          python -m venv "$RUNNER_TEMP/build"
-          "$RUNNER_TEMP/build/bin/pip" install --require-hashes --only-binary :all: -r requirements/standalone.txt
-          "$RUNNER_TEMP/build/bin/python" -I scripts/build_standalone.py
-          test -x "dist/rouseabout-linux-${{ matrix.arch }}"
-      - name: Start this user's systemd manager
-        run: |
-          sudo loginctl enable-linger "$(id -un)"
-          sudo systemctl start "user@$(id -u).service"
-      - name: Smoke test (foreground, systemd user unit, service install)
+        run: make standalone-native PY=python
+      # Only what runs no process of its own: the smoke test runs in the podman harness.
+      - name: It reports its version
         env:
           VERSION: ${{ needs.version.outputs.candidate }}
         run: |
-          XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          export XDG_RUNTIME_DIR
-          python -I scripts/smoke_standalone.py "dist/rouseabout-linux-${{ matrix.arch }}" \
-            --version "${VERSION:-$(cat .version)}" --systemd --service
+          test "$("dist/rouseabout-linux-${{ matrix.arch }}" --version)" = "rouseabout ${VERSION:-$(cat .version)}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: standalone-linux-${{ matrix.arch }}
@@ -313,6 +246,45 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  # The podman harness (scripts/test_system.py): everything that starts real processes, in
+  # throwaway containers with systemd as PID 1, on each distribution and architecture: the whole
+  # test suite with the 100% coverage gate, the executable's smoke test with its user service, and
+  # the installer end to end. Root podman: the runners' AppArmor limits rootless user namespaces.
+  system:
+    name: System (${{ matrix.distro }}, ${{ matrix.arch }})
+    needs: standalone
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu-26.04, debian-13]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Podman
+        run: |
+          command -v podman || { sudo apt-get update -q && sudo apt-get install -y -q podman; }
+          sudo podman --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: standalone-linux-${{ matrix.arch }}
+          path: dist
+      - name: The harness
+        env:
+          DISTRO: ${{ matrix.distro }}
+          BINARY: dist/rouseabout-linux-${{ matrix.arch }}
+        run: |
+          chmod +x "$BINARY"
+          python3 -I scripts/test_system.py --distro "$DISTRO" --binary "$BINARY" --container "sudo podman"
 
   # The wheel and the sdist that the release publishes to PyPI, built once here, and the
   # MCP Registry entry that points to them.
@@ -327,40 +299,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
-      - name: Build the wheel and the sdist
-        run: |
-          python -m venv "$RUNNER_TEMP/build"
-          "$RUNNER_TEMP/build/bin/pip" install --require-hashes --only-binary :all: -r requirements/build.txt
-          "$RUNNER_TEMP/build/bin/python" -m hatchling build -d dist
-      # Metadata, contents, the same wheel from the sdist, then the wheel installed without an
-      # index: --version and `rouseabout mcp` over stdio.
-      - name: Check and smoke-test them
-        run: python -I scripts/smoke_package.py dist --build-python "$RUNNER_TEMP/build/bin/python"
+      # Built with the build backend alone; then metadata, contents, the same wheel from the sdist,
+      # and the wheel installed without an index: --version and `rouseabout mcp` over stdio.
+      - run: make smoke-package PY=python
       - name: Validate the MCP Registry entry
-        env:
-          # Keep in step with release.yml (tests/test_package.py compares them).
-          MCP_PUBLISHER_VERSION: 1.8.9
-          MCP_PUBLISHER_SHA256: 4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8
-        run: |
-          archive=mcp-publisher_linux_amd64.tar.gz
-          curl -sSfLo "$RUNNER_TEMP/$archive" \
-            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/$archive"
-          echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
-          python -I scripts/release_meta.py server-json --output "$RUNNER_TEMP/server.json"
-          # The registry itself validates it: its being slow or down for a moment is no verdict.
-          for attempt in 1 2 3; do
-            if timeout 60 "$RUNNER_TEMP/mcp-publisher" validate "$RUNNER_TEMP/server.json"; then exit 0; fi
-            if [ "$attempt" -lt 3 ]; then sleep 20; fi
-          done
-          echo "::error::the MCP Registry did not validate server.json (see the lines above)"
-          exit 1
+        run: python3 -I scripts/ci_tools.py registry validate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: python-package
           path: |
-            dist/rouseabout-*.whl
-            dist/rouseabout-*.tar.gz
+            dist/python/rouseabout-*.whl
+            dist/python/rouseabout-*.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -369,7 +318,7 @@ jobs:
   # runs pull request code with the write token.
   candidate:
     name: Publish pull request candidate
-    needs: [version, standalone]
+    needs: [version, standalone, system]
     if: needs.version.outputs.candidate != ''
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -409,7 +358,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [test, install, security, actionlint, dependency-review, codeql, version, standalone, package]
+    needs: [test, system, security, actionlint, dependency-review, codeql, version, standalone, package]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

@@ -4,7 +4,7 @@ The entry point for AI agents working on this repository. Read it first, then fo
 
 ## The project
 
-rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use four MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
+rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use five MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
 
 ## Layout
 
@@ -13,7 +13,7 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 | `src/rouseabout/supervisor.py` | The loop: servers' lifecycle, requests, idle and update checks, process tracking, the MCP tools' implementation, the state file |
 | `src/rouseabout/hub.py` | The hub: its folder, settings, tool probe and hardening, login check, enabling Remote Control, the `HubTools` MCP adapter |
 | `src/rouseabout/mcp.py` | The MCP server: streamable HTTP for the hub (JSON responses, token, Host/Origin checks), stdio for `rouseabout mcp` |
-| `src/rouseabout/client.py` | The supervisor's clients (the CLI, `rouseabout mcp`): state file, requests, the four tools over stdio (`LocalTools`) |
+| `src/rouseabout/client.py` | The supervisor's clients (the CLI, `rouseabout mcp`): state file, requests, the hub's tools over stdio (`LocalTools`) |
 | `src/rouseabout/discovery.py` | Which folders are projects, their states and labels |
 | `src/rouseabout/activation.py` | The open set (`open.json`) and name resolution |
 | `src/rouseabout/locate.py` | Finding the `claude` executable and noticing its updates |
@@ -22,26 +22,27 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 | `src/rouseabout/cli.py`, `completion.py` | The command line |
 | `src/rouseabout/service.py`, `doctor.py` | The systemd unit and the checks |
 | `src/rouseabout/config.example.toml` | The commented configuration reference (`config init`) |
-| `install.sh` | POSIX sh installer from a checkout |
-| `scripts/` | Release metadata (version checks, release notes, the MCP Registry entry), the standalone build and its smoke test, the smoke test of the PyPI package |
-| `tests/` | pytest; `conftest.py` holds the fake `claude` |
+| `install.py` | The one-command installer (`curl ... \| python3 -`): a release's executable, `rouseabout login`, the service; one file, standard library |
+| `Makefile` | `make test` (here), `make test-system` (the podman harness), builds; `make help` |
+| `scripts/` | Release metadata (version checks, release notes, the MCP Registry entry), the standalone build and its smoke test, the smoke test of the PyPI package, the podman harness (`test_system.py`), CI's pinned tools and MCP Registry steps (`ci_tools.py`) |
+| `tests/` | pytest; `conftest.py` holds the fake `claude` and marks the `system` tests; `tests/system/`: the harness's images (tests, and the container build of the executable), the installer scenario and its fake `claude` |
 | `doc/` | User and developer documentation; `doc/assets/` the README images and their sources |
 | `.github/workflows/` | CI (`ci.yml`) and releases (`release.yml`) |
 
 ## Rules
 
 - **Runtime**: the Python standard library only, Python 3.11+. No new dependencies.
-- **Tests**: every change comes with tests; coverage stays at 100% of lines and branches. Tests never start a real `claude`: extend the fake in `tests/conftest.py` (and the shell one in `scripts/smoke_standalone.py`) instead.
+- **Tests**: every change comes with tests; coverage stays at 100% of lines and branches (`src/rouseabout` and `install.py`). Tests never start a real `claude`: extend the fake in `tests/conftest.py` (and the shell one in `scripts/smoke_standalone.py`, the one of the installer scenario in `tests/system/fake_claude.py`) instead.
+- **Where tests run**: on the machine, only the tests of the Python code. Anything that starts the fake `claude` as real processes (servers, sessions, PIDs, signals, process tracking), systemd, the standalone executable or the installer runs in the podman harness (`make test-system`, [Development](doc/development.md#the-podman-harness)): `tests/conftest.py` marks such tests `system` (any test using `fake_claude`, and `test_tracking.py`) and skips them outside it.
 - **Checks before you finish**, all must pass:
 
   ```bash
-  .venv/bin/ruff check src tests scripts
-  PYTHONSAFEPATH=1 .venv/bin/coverage run -m pytest && .venv/bin/coverage report
-  shellcheck --shell=sh install.sh                                    # when install.sh changed
-  ROUSEABOUT_INTEGRATION=1 .venv/bin/pytest tests/test_install_script.py   # when install.sh changed
+  make lint          # ruff on src, tests, scripts and install.py
+  make test          # the tests of the Python code
+  make test-system   # the podman harness: the whole suite with the 100% coverage gate, the executable, the installer
   ```
 
-  Set up `.venv` as [Development](doc/development.md) shows.
+  `make test-system` builds the executable when `dist/` has none; `DISTROS=debian-13` or `SUITES=pytest` narrow it while you work, but run it whole before you finish.
 - **Language**: repository content (code, comments, docs, commit messages) is English.
 - **License header**: every file that can hold a comment starts with `# Copyright (c) 2026 kogeler` and `# SPDX-License-Identifier: MIT` (after a shebang; one `<!-- … -->` line in HTML/SVG). Not in Markdown, `LICENSE`, `.version` or generated `requirements/*.txt`.
 - **Commits and pull requests** carry no AI attribution lines (no `Co-Authored-By`, no "Generated with").
@@ -66,9 +67,9 @@ Security and reliability rest on these; do not weaken them, and add tests when y
 
 ## Do not
 
-- Install or start the real service, or start a real `claude remote-control`, as part of tests or checks. `scripts/smoke_standalone.py --service` is for throwaway CI machines only.
+- Install or start the real service on the machine, run `install.py` there, or start a real `claude remote-control`, as part of tests or checks. `scripts/smoke_standalone.py --service` and the installer scenario run in the podman harness's throwaway containers only.
 - Run `rouseabout login` or `trust` for the person: they need a terminal and the person's answers.
-- Prune shared container stores or remove what you did not create.
+- Prune shared container stores or remove what you did not create. The harness removes its own images by name or id (`make system-images-clean`), never with `prune`.
 
 ## Find more
 

@@ -1,6 +1,6 @@
 # Getting started
 
-After [installing](installation.md), four steps, each done once.
+Four steps, each done once. [The installer](installation.md#in-one-command) does the first and the last for you: it runs `rouseabout login` in your terminal, then installs and starts the service.
 
 ## 1. Log in
 
@@ -8,10 +8,11 @@ After [installing](installation.md), four steps, each done once.
 rouseabout login
 ```
 
-It explains each step and skips the ones already done:
+It explains each step and skips the ones already done (`rouseabout login --check` tells what is missing, without a terminal):
 
 1. **The hub.** The hub runs with a Claude configuration of its own (`~/.local/state/rouseabout/claude`), so `login` runs `claude auth login` for it, in your browser. Your own login is neither used nor changed. Claude Code then asks once whether to enable Remote Control in that configuration; it belongs to rouseabout, which answers yes.
-2. **Your configuration.** Projects' servers run with your own Claude configuration, where Claude Code asks the same question once, and they have no terminal to answer it. If you never did, `login` runs Claude Code once in an empty folder of its own (`~/.local/state/rouseabout/setup`): it asks whether you trust that folder, then whether to enable Remote Control. You answer both, and Claude Code is stopped as soon as your answer is recorded.
+2. **Your login.** Projects' servers run with your own Claude login. If you are not logged in, `login` runs `claude auth login` for you.
+3. **Your configuration.** Projects' servers run with your own Claude configuration, where Claude Code asks the same question once, and they have no terminal to answer it. If you never did, `login` runs Claude Code once in an empty folder of its own (`~/.local/state/rouseabout/setup`): it asks whether you trust that folder, then whether to enable Remote Control. You answer both, and Claude Code is stopped as soon as your answer is recorded.
 
 ## 2. Choose where your projects are
 
@@ -46,6 +47,8 @@ skip   /home/me/projects/work/demo  (untrusted: run `rouseabout trust /home/me/p
 ```
 
 ## 4. Start the service
+
+The installer did. Installed another way:
 
 ```bash
 rouseabout service install

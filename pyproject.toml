@@ -1,7 +1,7 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 [build-system]
-# Pinned: install.sh installs it by hash from requirements/build.txt (same version).
+# Pinned: CI builds the packages with it, installed by hash from requirements/build.txt (same version).
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
@@ -60,15 +60,15 @@ packages = ["src/rouseabout"]
 # the checkout (no tmp/, no agent or CI files): enough to build the wheel by itself, to run the
 # tests and to read the documentation.
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "tests", "scripts", "doc", "requirements", "install.sh", "README.md", "CHANGELOG.md",
-                "SECURITY.md", "LICENSE", ".version", "pyproject.toml"]
+only-include = ["src", "tests", "scripts", "doc", "requirements", "install.py", "Makefile", "README.md",
+                "CHANGELOG.md", "SECURITY.md", "LICENSE", ".version", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"
 
 [tool.coverage.run]
-source = ["rouseabout"]
+source = ["rouseabout", "install"]
 branch = true
 data_file = ".venv/.coverage"
 

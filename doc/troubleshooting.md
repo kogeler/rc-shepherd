@@ -15,7 +15,9 @@ rouseabout service logs -f # what the supervisor and Claude Code print
 | `the hub is not logged in to Claude` | `rouseabout login` |
 | `Remote Control is not enabled for the hub yet` | `rouseabout login` |
 | `Remote Control is not enabled in your Claude configuration yet` | `rouseabout login` (step 2: you answer Claude Code's question yourself) |
-| `not logged in to Claude: run claude auth login` | Projects' servers use your own login: `claude auth login` |
+| `not logged in to Claude: run claude auth login` | Projects' servers use your own login: `rouseabout login` logs you in (or `claude auth login`) |
+| The installer stops at `no terminal to log in with` | It ran without a terminal (a script, a pipe from another tool), and something `rouseabout login --check` lists is missing: run it in a terminal, or add `--no-login` and run `rouseabout login` later |
+| The installer says `rouseabout is installed with uv` (or `pipx`) | That installation is theirs: `uv tool upgrade rouseabout` (or `pipx upgrade`), or uninstall it first to use the installer |
 | `Claude Code (claude) not found in …` | The service does not find `claude` in its `PATH`: run `rouseabout service install` from a shell where `claude` works, or set `claude_bin` to its absolute path |
 | `doctor`: the service runs another `claude` than your shell | Same fix, if it should use the same one |
 | A project is `skip … untrusted` | `rouseabout trust <path>` in a terminal. Each project needs its own: for rouseabout, trusting the folder that holds them does not cover them |
@@ -36,6 +38,7 @@ rouseabout service logs -f # what the supervisor and Claude Code print
 | `cannot start the hub's MCP server on 127.0.0.1:PORT` | Another program uses `[hub] port`: free it, or set `port = 0` (any free port) and restart the service |
 | `rouseabout mcp` answers `supervisor not running` while the service runs | The MCP client started it as another user, or with an `XDG_RUNTIME_DIR` that is not the service's (unset is fine: `/run/user/<uid>` is then used). Compare `rouseabout status` in a terminal |
 | `status`: `settings file changed` | Claude Code starts no new session on that server until it restarts: `rouseabout reload --apply` |
+| Sessions in the Claude app show a 400K context on a 1M model | Not a limit rouseabout sets: Claude Code's `auto` auto-compact window, which Anthropic tunes per model (400K on the current 1M models) to lower the cost of long sessions. The model keeps its 1M window; the conversation is compacted near 400K. To use the full window in the projects' sessions, set `[defaults] env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = "1000000" }`, then restart their servers (`restart_session` from the hub, or `rouseabout reload --apply`). Longer requests use more of your plan's limits |
 | A started project never closes | Something its sessions started still runs (a dev server, `tmux`…): it counts as work. Stop it, or `rouseabout close --force` |
 
 ## Limitations

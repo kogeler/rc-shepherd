@@ -1,0 +1,15 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+# Builds the standalone executable (scripts/test_system.py --build): Python 3.14 on an older glibc
+# (Debian 12: 2.36) than every supported system, so that the executable runs on all of them, as
+# the ones CI builds on Ubuntu 24.04 do. PyInstaller and its dependencies come from
+# requirements/standalone.txt, by hash. BASE is a pinned image.
+ARG BASE
+FROM ${BASE}
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends binutils \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY standalone.txt /opt/requirements-standalone.txt
+RUN python3 -m venv /opt/build \
+ && /opt/build/bin/pip install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
+      -r /opt/requirements-standalone.txt

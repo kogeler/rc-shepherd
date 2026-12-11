@@ -21,15 +21,14 @@ TYPE_DELAY, OUTPUT_DELAY, HOLD = 0.045, 0.18, 4.0
 # ("cmd", text): a typed command; ("out", text, [(start, end, color)]): an output line;
 # ("pause", seconds).
 SCRIPT = [
-    ("cmd", "sh rouseabout/install.sh --no-service"),
-    ("out", "installed rouseabout 0.9.0: ~/.local/bin/rouseabout", []),
+    ("cmd", "curl -fsSL https://…/rouseabout/main/install.py | python3 -"),
+    ("out", "installed rouseabout 0.13.0: ~/.local/bin/rouseabout", []),
+    ("out", "the hub is logged in to Claude (its own configuration)", []),
+    ("out", "service started", [(0, 15, GREEN)]),
     ("pause", 0.6),
-    ("cmd", "rouseabout login"),
-    ("out", "the hub is logged in", []),
+    ("cmd", "rouseabout trust ~/code/web"),
+    ("out", "/home/me/code/web is trusted", []),
     ("pause", 0.4),
-    ("cmd", "rouseabout service install"),
-    ("out", "service installed and started", []),
-    ("pause", 0.6),
     ("cmd", "rouseabout list"),
     ("out", "avail  ~/code/api   (available: rouseabout open api)", [(0, 5, GREEN)]),
     ("out", "avail  ~/code/web   (available: rouseabout open web)", [(0, 5, GREEN)]),
