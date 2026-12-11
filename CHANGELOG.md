@@ -6,6 +6,7 @@ The hub restarts itself when you ask it to, from the phone: its own Claude Code,
 
 - `restart_hub`, a sixth MCP tool (the hub's, and `rouseabout mcp`'s). By default it restarts the hub's own server a few seconds after it answers, after reading the configuration again (refused, with nothing restarted, if it is invalid); the conversation disconnects for a moment and reconnects, and the projects' servers keep running. With `service`, it restarts all of rouseabout: the supervisor stops every server and exits, and systemd starts it again with its version and configuration of then, the started projects included. That is refused unless rouseabout runs as its systemd service, when what systemd would start fails `rouseabout config check`, and while a started project's sessions work, unless `force`. The hub's instructions say to use it only when asked.
 - The unit already restarts rouseabout after any exit but an invalid configuration (`Restart=always`, since 0.9.0): installed services need no change.
+- Pull requests: CI writes the changelog section of the version a pull request releases at the end of its body (`pr-body.yml`, at every push and edit); the rest of the body is its author's.
 
 ## 0.14.0
 

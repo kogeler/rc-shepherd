@@ -86,11 +86,13 @@ def wait_for(what: str, check, timeout: float = 30.0):
 
 
 def alive(pid: int) -> bool:
+    """Running, not a zombie. A process that exits while it is looked at is gone."""
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (ProcessLookupError, FileNotFoundError):
         return False
-    return Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text().split()[2]
+    return "Z" not in stat.split()[2]
 
 
 def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:

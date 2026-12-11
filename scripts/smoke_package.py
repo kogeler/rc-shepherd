@@ -29,7 +29,7 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-TOOLS = {"list_projects", "start_session", "list_sessions", "stop_session", "restart_session"}
+TOOLS = {"list_projects", "start_session", "list_sessions", "stop_session", "restart_session", "restart_hub"}
 MCP_NAME = "io.github.kogeler/rouseabout"
 
 
