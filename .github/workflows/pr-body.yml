@@ -3,11 +3,12 @@
 name: PR body
 
 # The end of a pull request's body: the CHANGELOG.md section of the version it releases, between
-# two markers (scripts/release_meta.py pr-body), written at every push. The rest is its author's.
+# two markers (scripts/release_meta.py pr-body), written at every push, and again when the body is
+# edited (replaced as a whole, say): its own edits start no run. The rest is its author's.
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, edited]
 
 # It edits pull requests and nothing else. Never pull_request_target: the code of a pull request
 # never runs with a write token, and only this repository's branches get one (a fork's does not).
@@ -65,7 +66,7 @@ jobs:
             const pull = await github.rest.pulls.get({ ...context.repo, pull_number: number });
             const now = pull.data.body || "";
             if (now !== read) {
-              core.setFailed("The body was edited while this job ran: nothing was written. Re-run this job.");
+              core.notice("The body was edited while this job ran: the run of that edit writes it.");
             } else if (now === updated) {
               core.notice("The body already holds this changelog section.");
             } else {

@@ -119,7 +119,8 @@ def pr_body(body: str, base: str, root: Path = REPO) -> str:
     body = body.replace("\r\n", "\n")
     starts, ends = body.count(PR_START), body.count(PR_END)
     if starts != ends or starts > 1 or (starts and body.index(PR_END) < body.index(PR_START)):
-        raise MetaError("the changelog markers of the pull request's body are broken: fix them in its description")
+        raise MetaError("the changelog markers of the pull request's body are broken: remove them from its text, "
+                        "the workflow writes them")
     before, _, rest = body.partition(PR_START)
     after = rest.partition(PR_END)[2]
     block = f"{PR_START}\n{pr_changelog(base, root)}\n{PR_END}"

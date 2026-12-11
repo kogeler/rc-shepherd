@@ -127,12 +127,13 @@ def test_pr_body(root):
 
 def test_the_pr_body_workflow():
     """It edits pull requests only, of this repository's branches only, and never runs their code with
-    pull_request_target; it does not overwrite a body edited meanwhile."""
+    pull_request_target; it runs again when the body is edited, and does not overwrite an edit."""
     workflow = REPO / ".github" / "workflows" / "pr-body.yml"
     if not workflow.exists():
         pytest.skip("no CI files here (the source distribution leaves them out)")
     text = workflow.read_text()
-    assert "on:\n  pull_request:\n    branches: [main]\n" in text and "secrets." not in text
+    assert ("on:\n  pull_request:\n    branches: [main]\n    types: [opened, reopened, synchronize, edited]\n"
+            in text and "secrets." not in text)
     assert "\n  pull_request_target:" not in text
     assert "permissions:\n  contents: read\n  pull-requests: write\n\n" in text
     assert "if: github.event.pull_request.head.repo.full_name == github.repository" in text
