@@ -855,6 +855,34 @@ def test_local_restart_session(env, demand, kills):
     assert sup.now - 1000.0 >= cli.load_config(None, env).supervisor.stop_timeout + 30
 
 
+def test_local_restart_hub(env, demand, kills):
+    from rouseabout.config import default_state_file
+    from rouseabout.supervisor import RESTART_CHECK_TIMEOUT
+    state_file = default_state_file(env)
+    demand_state(env, [HUB])
+    tools, _ = local(env, lambda s: demand_state(env, [HUB], handled=[s.request()["id"]]))
+    assert use(tools, "restart_hub") == hub.restarting(False)
+    assert queued(state_file) == [{"action": "restart_hub", "service": False, "force": False}]
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+    tools, _ = local(env, lambda s: demand_state(env, [HUB], handled=[s.request()["id"]]))
+    assert use(tools, "restart_hub", service=True) == hub.restarting(True)
+    assert queued(state_file) == [{"action": "restart_hub", "service": True, "force": False}]
+    assert kills[-1] == (4242, signal.SIGUSR1)
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+    working = "the sessions of web are working: wait, or use force (it interrupts them)"
+    tools, _ = local(env, lambda s: demand_state(env, [HUB], handled=[s.request()["id"]], rejected=[
+        {"id": "older", "path": None, "reason": "x"}, {"id": s.request()["id"], "path": None, "reason": working}]))
+    assert use(tools, "restart_hub", service=True, force=True) == f"error: {working}"
+    assert queued(state_file) == [{"action": "restart_hub", "service": True, "force": True}]
+    for request in restart_dir(state_file).iterdir():
+        request.unlink()
+    tools, sup = local(env)  # never handled
+    assert use(tools, "restart_hub") == "error: the supervisor is still at it: check list_sessions in a moment"
+    assert sup.now - 1000.0 >= RESTART_CHECK_TIMEOUT + 10
+
+
 def messages_bytes(messages):
     return b"".join(json.dumps(m).encode() + b"\n" for m in messages)
 

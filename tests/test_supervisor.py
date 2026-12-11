@@ -910,8 +910,9 @@ def test_hub_runs_restricted_in_its_own_folder_and_configuration(on_demand, home
     assert paths.hub_settings.stat().st_mode & 0o777 == 0o600
     assert not paths.hub_settings.with_name("hub-probe.json").exists()
     assert ("info", "hub", "hub sessions get these tools only: EndConversation, Read, "
-            "mcp__rouseabout__list_projects, mcp__rouseabout__list_sessions, mcp__rouseabout__restart_session, "
-            "mcp__rouseabout__start_session, mcp__rouseabout__stop_session") in s.rec.records
+            "mcp__rouseabout__list_projects, mcp__rouseabout__list_sessions, mcp__rouseabout__restart_hub, "
+            "mcp__rouseabout__restart_session, mcp__rouseabout__start_session, mcp__rouseabout__stop_session"
+            ) in s.rec.records
     assert call_["tool_search"] == "false"
     # A project's server gets none of it.
     s.open_path(home / "projects" / "alpha")
@@ -1451,7 +1452,7 @@ def test_restart_session(on_demand, home, monkeypatch):
     tools = hubmod.HubTools(s, sleep=sleep, clock=clock)
     s.step()
     assert tools.restart({}) == {"restarted": [], "skipped": [], "next": "nothing was restarted: no project is started"}
-    with pytest.raises(mcp.ToolError, match="hub: the hub is never restarted by a tool: `rouseabout restart hub`"):
+    with pytest.raises(mcp.ToolError, match=r"^hub: restart_session leaves the hub alone: restart_hub restarts it$"):
         tools.restart({"project": "hub"})
     with pytest.raises(mcp.ToolError, match="no running server for alpha"):
         tools.restart({"project": "alpha"})
@@ -2158,15 +2159,165 @@ def test_waiting_servers_cost_no_process_scan(make_sup, home, monkeypatch):
     assert scans == [{child.path}] and child.proc is not None  # once, when it is due
 
 
+def test_restart_hub(on_demand, home, config_file, fake_claude):
+    """restart_hub, by default: the hub's own Claude Code alone, a few seconds after its answer and with the
+    configuration read again, so that what changed applies to it; the projects' servers keep running."""
+    _, log = fake_claude
+    s = on_demand(hub=True)
+    a = home / "projects" / "alpha"
+    clock = Clock(0.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+        s.now["t"] += seconds
+        s.step()
+
+    def capacities():  # of each hub server started, once it runs
+        runs = [c["argv"] for c in calls(log) if c["cwd"] == str(s.cfg.paths.hub_dir)]
+        return [argv[argv.index("--capacity") + 1] for argv in runs]
+
+    tools = hubmod.HubTools(s, sleep=sleep, clock=clock)
+    restart_hub = {t.name: t for t in tools.tools()}["restart_hub"].run
+    s.step()
+    master = s.hub_child.proc
+    tools.start({"project": "alpha"})
+    first = s.children[a].proc
+    assert master is not None and first is not None
+    assert wait_for(lambda: capacities() == ["32"]), capacities()
+    valid = config_file.read_text()
+    config_file.write_text(valid + "[discovery]\nroots = 5\n")
+    with pytest.raises(mcp.ToolError, match=r"^the configuration is invalid, nothing was restarted: "):
+        restart_hub({})
+    assert s.restart_at is None
+    config_file.write_text(valid + "[defaults]\ncapacity = 7\n")
+    assert restart_hub({}) == hubmod.restarting(False)
+    assert s.restart_at == s.clock() + hubmod.RESTART_DELAY and not s.restart_service
+    assert "restart of the hub requested: in 5s" in s.rec.messages(s.hub_child.name)
+    assert s.children[a].options.capacity == 7 and s.children[a].proc is first  # read, not applied to it
+    assert restart_hub({}) == hubmod.restarting(False)  # already on its way
+    assert s.rec.messages(s.hub_child.name).count("restart of the hub requested: in 5s") == 1
+    s.step()  # the answer goes out first
+    assert s.hub_child.proc is master and master.poll() is None
+    s.clock.now += hubmod.RESTART_DELAY
+    s.step()
+    assert master.poll() is not None and s.hub_child.proc not in (None, master) and s.restart_at is None
+    assert not s.stopping and s.children[a].proc is first and first.poll() is None
+    assert wait_for(lambda: capacities() == ["32", "7"]), capacities()
+
+
+def test_restart_hub_service(on_demand, home, monkeypatch, tmp_path):
+    """restart_hub with service stops everything a few seconds after its answer, and systemd, whose unit
+    starts rouseabout again whenever it exits, does the rest: only as that unit, only when what systemd
+    would start passes `config check`, and not while a project's sessions work, unless force."""
+    s = on_demand(hub=True)
+    a = home / "projects" / "alpha"
+    clock = Clock(0.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+        s.now["t"] += seconds
+        s.step()
+
+    tools = hubmod.HubTools(s, sleep=sleep, clock=clock)
+    restart_hub = {t.name: t for t in tools.tools()}["restart_hub"].run
+    s.step()
+    master = s.hub_child.proc
+    assert master is not None
+    s.in_unit = lambda: False
+    with pytest.raises(mcp.ToolError, match=r"^rouseabout does not run as its systemd service here, so nothing "
+                                            r"would start it again: restart it where it runs$"):
+        restart_hub({"service": True})
+    s.in_unit = lambda: True
+    seen = []
+    real = s.run_cmd
+    s.run_cmd = lambda argv, **kw: (seen.append(argv), real(argv, **kw))[1]
+
+    def own(script):
+        s.own_command = lambda: [sys.executable, "-c", script]
+
+    own("import sys; print('ok'); print('invalid configuration: x', file=sys.stderr); sys.exit(78)")
+    with pytest.raises(mcp.ToolError, match=r"rouseabout would not start again, nothing was restarted: .* failed: "
+                                            r"invalid configuration: x$"):
+        restart_hub({"service": True})
+    assert seen[-1][3:] == ["--config", str(s.cfg.paths.config_file), "config", "check"]
+    config = s.cfg.paths.config_file
+    s.cfg.paths.config_file = tmp_path / "missing.toml"  # the defaults: no --config, as systemd starts it
+    own("raise SystemExit(3)")
+    with pytest.raises(mcp.ToolError, match=r"failed: exit code 3$"):
+        restart_hub({"service": True})
+    assert seen[-1][3:] == ["config", "check"]
+    s.cfg.paths.config_file = config
+    s.own_command = lambda: [str(tmp_path / "gone")]
+    with pytest.raises(mcp.ToolError, match=r"nothing was restarted: cannot run .*gone"):
+        restart_hub({"service": True})
+    monkeypatch.setattr(sv, "RESTART_CHECK_TIMEOUT", 0.2)
+    own("import time; time.sleep(5)")
+    with pytest.raises(mcp.ToolError, match=r"nothing was restarted: cannot run .* timed out"):
+        restart_hub({"service": True})
+    own("")
+    tools.start({"project": "alpha"})
+    first = s.children[a].proc
+    monkeypatch.setattr(s, "idle_for", lambda child, marks=None: None)
+    with pytest.raises(mcp.ToolError, match=r"^the sessions of alpha are working: wait, or use force \(it "
+                                            r"interrupts them\)$"):
+        restart_hub({"service": True})
+    assert s.restart_at is None
+    assert restart_hub({}) == hubmod.restarting(False)  # the hub alone: its sessions are not asked about
+    assert not s.restart_service
+    assert restart_hub({"service": True, "force": True}) == hubmod.restarting(True)  # it becomes all of it
+    assert s.restart_at == s.clock() + hubmod.RESTART_DELAY and s.restart_service
+    assert ("restart of rouseabout requested: stopping in 5s, then systemd starts it again (interrupting alpha)"
+            in s.rec.messages())
+    checks = len(seen)
+    assert restart_hub({"service": True}) == hubmod.restarting(True) and len(seen) == checks  # on its way
+    assert restart_hub({}) == hubmod.restarting(False) and s.restart_service  # the hub goes with it
+    s.step()  # the answer goes out first
+    assert not s.stopping and master.poll() is None
+    s.clock.now += hubmod.RESTART_DELAY
+    s.step()
+    assert s.stopping and "stopping for restart_hub: systemd starts rouseabout again" in s.rec.messages()
+    assert s.hub_child.proc is master and master.poll() is None  # stopped with the rest, not restarted
+    s.shutdown()  # what run() does once the loop ends: every server stops, the hub's Claude Code included
+    assert master.poll() is not None and first.poll() is not None
+    assert not s.cfg.paths.state_file.exists() and str(a) in open_json(s)  # started again with rouseabout
+
+
+def test_restart_hub_requests(on_demand, home, monkeypatch):
+    """`rouseabout mcp`'s restart_hub: one request, rejected when nothing happens."""
+    s = on_demand()
+    s.step()
+    s.in_unit, s.own_command = (lambda: True), (lambda: [sys.executable, "-c", ""])
+    s.open_path(home / "projects" / "alpha")
+    s.step()
+    monkeypatch.setattr(s, "idle_for", lambda child, marks=None: None)
+    state_file = s.cfg.paths.state_file
+    busy = sv.request(state_file, {"action": "restart_hub", "service": True})
+    bad = sv.request(state_file, {"action": "restart_hub", "force": "yes"})
+    worse = sv.request(state_file, {"action": "restart_hub", "service": 1})
+    s.step()
+    assert [(r["id"], r["reason"]) for r in state_of(s)["rejected"]] == [
+        (busy, "the sessions of alpha are working: wait, or use force (it interrupts them)"),
+        (bad, "malformed request: service or force"), (worse, "malformed request: service or force")]
+    assert s.restart_at is None and {busy, bad, worse} <= set(state_of(s)["handled"])
+    hub_only = sv.request(state_file, {"action": "restart_hub"})
+    s.step()
+    assert s.restart_at is not None and not s.restart_service and hub_only in state_of(s)["handled"]
+    forced = sv.request(state_file, {"action": "restart_hub", "service": True, "force": True})
+    s.step()
+    assert s.restart_service and forced in state_of(s)["handled"] and len(state_of(s)["rejected"]) == 3
+    s.shutdown()
+
+
 def test_the_hub_is_told_what_it_must_never_suggest():
     """It always runs: it offers to stop nothing, and names whose server it talks about."""
     text = " ".join(hubmod.CLAUDE_MD.split())
     for phrase in ("never offer to stop one", "never stop one the user did not name",
                    'never "the server" or "the service" alone', "you always run",
-                   "you cannot stop or restart yourself or rouseabout", "say nothing about what is on the disk"):
+                   "you cannot stop yourself or rouseabout, and you restart them only when the user asks for it",
+                   "say nothing about what is on the disk"):
         assert phrase in text, phrase
     for tool in hubmod.HubTools(sup=None).tools():
-        if tool.name in ("stop_session", "restart_session"):
+        if tool.name in ("stop_session", "restart_session", "restart_hub"):
             assert "when the user asks for it" in tool.description, tool.name
 
 

@@ -94,7 +94,7 @@ env = {}
 # login`). Its sessions may only use the tools of an MCP server that
 # rouseabout runs on 127.0.0.1: no shell, no files, no web.
 # MCP port on 127.0.0.1 (0 = any free port). A change applies when the
-# service restarts.
+# service restarts (restart_hub with service, from the hub).
 port = 0
 # Its environment name in the Claude apps. Fields: {name}, {parent}, {host}.
 name = "hub"

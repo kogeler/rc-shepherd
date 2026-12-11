@@ -39,7 +39,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 # The MCP tools, in the order the hub and `rouseabout mcp` list them.
-TOOLS = ("list_projects", "start_session", "list_sessions", "stop_session", "restart_session")
+TOOLS = ("list_projects", "start_session", "list_sessions", "stop_session", "restart_session", "restart_hub")
 FAKE_CLAUDE = """#!/bin/sh
 LOG={log}
 case "$1" in
@@ -48,7 +48,8 @@ case "$1" in
     -p) printf '%s' '{{"type": "system", "subtype": "init", "tools": ["Read", "EndConversation", '
         printf '%s' '"mcp__rouseabout__list_projects", "mcp__rouseabout__start_session", '
         printf '%s' '"mcp__rouseabout__list_sessions", "mcp__rouseabout__stop_session", '
-        printf '%s\\n' '"mcp__rouseabout__restart_session"]}}'
+        printf '%s' '"mcp__rouseabout__restart_session", '
+        printf '%s\\n' '"mcp__rouseabout__restart_hub"]}}'
         exec sleep 300 ;;
     *) echo '{{"loggedIn": true}}'; exit 0 ;;
 esac
@@ -85,11 +86,13 @@ def wait_for(what: str, check, timeout: float = 30.0):
 
 
 def alive(pid: int) -> bool:
+    """Running, not a zombie. A process that exits while it is looked at is gone."""
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (ProcessLookupError, FileNotFoundError):
         return False
-    return Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text().split()[2]
+    return "Z" not in stat.split()[2]
 
 
 def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
@@ -315,6 +318,17 @@ def tool(url: str, token: str, name: str, **arguments) -> dict:
     return value
 
 
+def refused(url: str, token: str, name: str, why: str, **arguments) -> None:
+    """A tool call that must fail, saying `why`."""
+    result = mcp_call(url, token, "tools/call", {"name": name, "arguments": arguments})
+    if not result["isError"] or why not in json.loads(result["content"][0]["text"])["error"]:
+        fail(f"{name} {arguments} should have been refused ({why}): {result}")
+
+
+def main_pid(unit: str) -> int:
+    return int(run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"]).stdout)
+
+
 def on_demand(exe: Path, root: Path) -> None:
     """The hub's MCP tools, called with the URL and token the fake hub received."""
     box = Sandbox(root)
@@ -322,7 +336,7 @@ def on_demand(exe: Path, root: Path) -> None:
     supervisor = subprocess.Popen([exe, "--config", box.config, "run"], env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
-        box.served_pid(exe, env, "hub")
+        hub_pid = box.served_pid(exe, env, "hub")
         url, token, _ = box.mcp_lines()[str(root / "data" / "rouseabout" / "hub")]
         if not url.startswith("http://127.0.0.1:") or token == "<unset>":
             fail(f"the hub server did not get the MCP variables: {url} {token}")
@@ -344,6 +358,14 @@ def on_demand(exe: Path, root: Path) -> None:
         if [(r["project"], r["status"]) for r in restarted] != [("smoke-app", "running")]:
             fail(f"restart_session: {restarted}")
         tool(url, token, "stop_session", project="smoke-app", force=True)
+        # The hub's own server alone, a few seconds after the answer; the supervisor keeps running.
+        if tool(url, token, "restart_hub")["restarting"] != "hub":
+            fail("restart_hub did not say it restarts the hub")
+        wait_for("the hub's server to stop", lambda: not alive(hub_pid), timeout=30)
+        if box.served_pid(exe, env, "hub") == hub_pid or supervisor.poll() is not None:
+            fail("restart_hub did not start the hub's server again under the same supervisor")
+        # All of rouseabout, but run by hand, not by its systemd unit: nothing would start it again.
+        refused(url, token, "restart_hub", "does not run as its systemd service", service=True, force=True)
         print("ok hub MCP tools: " + ", ".join(TOOLS))
         stdio_tools(exe, box, env)
     finally:
@@ -471,6 +493,22 @@ def service(exe: Path, root: Path) -> None:
         print(doctor.stdout)
         if "✓ service active" not in doctor.stdout:
             fail("doctor does not see the service it installed as active")
+        # restart_hub with service: the supervisor stops everything and exits, and the unit (Restart=always)
+        # starts it again, the hub and the started project included. Not while the project's "command" runs,
+        # unless force.
+        url, token = next((u, t) for u, t, _ in box.mcp_lines().values() if u != "<unset>")
+        refused(url, token, "restart_hub", "the sessions of smoke-app are working", service=True)
+        main = main_pid("rouseabout.service")
+        if tool(url, token, "restart_hub", service=True, force=True)["restarting"] != "rouseabout":
+            fail("restart_hub did not say it restarts rouseabout")
+        wait_for("systemd to start rouseabout again", lambda: main_pid("rouseabout.service") not in (0, main),
+                 timeout=90)
+        old = (hub_pid, pid)
+        hub_pid = box.served_pid(exe, env, "hub")
+        pid = box.served_pid(exe, env)
+        if {hub_pid, pid} & set(old) or any(alive(p) for p in old):
+            fail(f"restart_hub left servers of the old supervisor: {old} -> {(hub_pid, pid)}")
+        print("ok restart_hub: systemd started rouseabout again, with the hub and the started project")
     finally:
         print(run([exe, "--config", box.config, "service", "uninstall"], env=env).stdout)
     wait_for("the servers to stop", lambda: not alive(pid) and not alive(hub_pid), timeout=10)

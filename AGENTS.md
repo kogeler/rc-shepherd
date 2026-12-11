@@ -4,7 +4,7 @@ The entry point for AI agents working on this repository. Read it first, then fo
 
 ## The project
 
-rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use five MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
+rouseabout keeps one Claude Code Remote Control server, the **hub**, always running for a person's Claude account, and starts the Remote Control servers of their projects when the hub (or the `open` command) asks. The hub's sessions may only use six MCP tools served by rouseabout on `127.0.0.1`. One process, `rouseabout run`, runs as a systemd user unit on Linux. Overview: [README.md](README.md); full documentation: [doc/README.md](doc/README.md).
 
 ## Layout
 
@@ -27,7 +27,7 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 | `scripts/` | Release metadata (version checks, release notes, the MCP Registry entry), the standalone build and its smoke test, the smoke test of the PyPI package, the podman harness (`test_system.py`), CI's pinned tools and MCP Registry steps (`ci_tools.py`) |
 | `tests/` | pytest; `conftest.py` holds the fake `claude` and marks the `system` tests; `tests/system/`: the harness's images (tests, and the container build of the executable), the installer scenario and its fake `claude` |
 | `doc/` | User and developer documentation; `doc/assets/` the README images and their sources |
-| `.github/workflows/` | CI (`ci.yml`) and releases (`release.yml`) |
+| `.github/workflows/` | CI (`ci.yml`), releases (`release.yml`), the changelog section in pull requests' bodies (`pr-body.yml`) |
 
 ## Rules
 
@@ -46,6 +46,7 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 - **Language**: repository content (code, comments, docs, commit messages) is English.
 - **License header**: every file that can hold a comment starts with `# Copyright (c) 2026 kogeler` and `# SPDX-License-Identifier: MIT` (after a shebang; one `<!-- … -->` line in HTML/SVG). Not in Markdown, `LICENSE`, `.version` or generated `requirements/*.txt`.
 - **Commits and pull requests** carry no AI attribution lines (no `Co-Authored-By`, no "Generated with").
+- **Pull request bodies**: write the body yourself, for the person who reviews it: what changed and why, how it was checked, what is left or needs their decision. Do not paste the changelog into it: the `PR body` workflow (`pr-body.yml`) adds the `CHANGELOG.md` section of the version the pull request releases at the end of the body, between `<!-- rouseabout-changelog:start -->` and `<!-- rouseabout-changelog:end -->`, and writes it again at every push and whenever the body is edited. Never write those markers yourself, not even quoted, nor anything between them; to change that part, change `CHANGELOG.md`.
 - **Version and changelog**: the version lives in `.version` only; a raised version needs its `## X.Y.Z` section in `CHANGELOG.md`. See [Releases](doc/development.md#releases).
 - **Docs**: when behaviour changes, update the matching page in `doc/` and `config.example.toml`. Keep the README short: it links to `doc/`. The README is also the PyPI page: its links stay absolute, and it keeps its `mcp-name:` line, which the MCP Registry looks for (`tests/test_package.py`).
 - **Packages**: the sdist holds only what `[tool.hatch.build.targets.sdist] only-include` lists. PyPI and the MCP Registry are published by the release workflow alone (trusted publishing, GitHub OIDC): no token is stored anywhere.

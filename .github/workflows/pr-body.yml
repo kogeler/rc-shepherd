@@ -1,0 +1,75 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+name: PR body
+
+# The end of a pull request's body: the CHANGELOG.md section of the version it releases, between
+# two markers (scripts/release_meta.py pr-body), written at every push, and again when the body is
+# edited (replaced as a whole, say): its own edits start no run. The rest is its author's.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+# It edits pull requests and nothing else. Never pull_request_target: the code of a pull request
+# never runs with a write token, and only this repository's branches get one (a fork's does not).
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-body-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changelog:
+    name: Changelog in the body
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Check out the proposed change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Read the body
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            const fs = await import("node:fs/promises");
+            const pull = await github.rest.pulls.get({ ...context.repo, pull_number: context.payload.pull_request.number });
+            await fs.writeFile(`${process.env.RUNNER_TEMP}/body.md`, pull.data.body || "", "utf8");
+      - name: Put the changelog section in it
+        working-directory: source
+        run: |
+          base="$(cat ../base/.version 2>/dev/null || echo 0.0.0)"
+          python -I scripts/release_meta.py pr-body --base "$base" --body "$RUNNER_TEMP/body.md" \
+            --output "$RUNNER_TEMP/updated-body.md"
+      - name: Write the body
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            const fs = await import("node:fs/promises");
+            const number = context.payload.pull_request.number;
+            const read = await fs.readFile(`${process.env.RUNNER_TEMP}/body.md`, "utf8");
+            const updated = await fs.readFile(`${process.env.RUNNER_TEMP}/updated-body.md`, "utf8");
+            const pull = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            const now = pull.data.body || "";
+            if (now !== read) {
+              core.notice("The body was edited while this job ran: the run of that edit writes it.");
+            } else if (now === updated) {
+              core.notice("The body already holds this changelog section.");
+            } else {
+              await github.rest.pulls.update({ ...context.repo, pull_number: number, body: updated });
+              core.notice(`Pull request #${number}: changelog section written.`);
+            }

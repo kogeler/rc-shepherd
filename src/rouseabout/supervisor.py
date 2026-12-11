@@ -25,7 +25,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from rouseabout import activation, hub, locate, mcp, procscan
+from rouseabout import activation, hub, locate, mcp, procscan, service
 from rouseabout.config import (
     CONFIG_DIR_VAR,
     PERMISSION_MODES,
@@ -61,6 +61,9 @@ IDLE_CHECK_EVERY = 30.0  # seconds between two idle checks of a server
 MEMORY_EVERY = 30.0  # seconds between two memory readings of a server
 REJECTED_KEPT = 50  # rejected requests (and ids of the handled ones) kept in the state file: a
 # restart of every project from `rouseabout mcp` gives one rejection per project left alone
+RESTART_CHECK_TIMEOUT = 30.0  # seconds restart_hub gives `config check` of what systemd would start
+NOT_IN_UNIT = ("rouseabout does not run as its systemd service here, so nothing would start it again: restart it "
+               "where it runs")
 REQUEST_MAX_AGE = 300.0  # seconds after which a request nobody handled is dropped (its command gave up)
 CALL_TIMEOUT = 60.0  # seconds an MCP tool waits for the supervisor's loop, at least
 MEMORY_RETRY = 10.0  # seconds between two checks of the free memory a server waits for
@@ -312,6 +315,12 @@ class Supervisor:
         self.hub_lock: int | None = None  # held while the hub is prepared and while it runs
         self.last_beat = 0.0
         self.phase = "starting"  # then "running", then "stopping": systemd's timeouts apply to the others
+        self.in_unit = service.inside_unit  # restart_hub: only systemd, whose unit restarts it, can start it again
+        self.own_command = service.own_command
+        # restart_hub: when (clock time) it acts, and whether it then stops the supervisor (all of
+        # rouseabout, which systemd starts again) or restarts the hub's server alone
+        self.restart_at: float | None = None
+        self.restart_service = False
         self.over_limit = False
 
     @property
@@ -1032,6 +1041,60 @@ class Supervisor:
                     "note": f"its server was started by hand (pid {by_hand}) and keeps running"}
         return {"project": project, "status": "stopped"}
 
+    def tool_restart_hub(self, service: bool, force: bool) -> dict:
+        self.restart_self(service, force)
+        return hub.restarting(service)
+
+    def restart_self(self, service: bool, force: bool) -> None:
+        """restart_hub, for the hub and `rouseabout mcp`, hub.RESTART_DELAY from now (once the answer, and
+        the hub's reply, are out): the hub's server alone, after reading the configuration again, so that
+        what changed applies to it (the projects' servers keep running); or, with `service`, everything:
+        the supervisor stops every server and exits, and systemd, whose unit restarts rouseabout whenever
+        it exits, starts it again with its version and configuration of then. ToolError, and nothing
+        happens, when the configuration is invalid; with `service`, also when rouseabout does not run as
+        that unit, when what systemd would start fails `config check` (it would not start again), or,
+        without `force`, while a started project's sessions work."""
+        if self.restart_at is not None and (self.restart_service or not service):
+            return  # already on its way
+        if not service:
+            error = self.reload_config(apply=False)
+            if error is not None:
+                raise mcp.ToolError(f"the configuration is invalid, nothing was restarted: {error}")
+            self.log(f"restart of the hub requested: in {hub.RESTART_DELAY:g}s", self.hub_child.name)
+            self.restart_at = self.clock() + hub.RESTART_DELAY
+            return
+        if not self.in_unit():
+            raise mcp.ToolError(NOT_IN_UNIT)
+        working = sorted(c.label or c.name for c in self.children.values()
+                         if not c.is_hub and c.proc is not None and self.idle_for(c) is None)
+        if working and not force:
+            raise mcp.ToolError(f"the sessions of {', '.join(working)} are working: wait, or use force (it "
+                                "interrupts them)")
+        problem = self.restart_check()
+        if problem is not None:
+            raise mcp.ToolError(f"rouseabout would not start again, nothing was restarted: {problem}")
+        self.log(f"restart of rouseabout requested: stopping in {hub.RESTART_DELAY:g}s, then systemd starts it again"
+                 + (f" (interrupting {', '.join(working)})" if working else ""))
+        self.restart_at, self.restart_service = self.clock() + hub.RESTART_DELAY, True
+
+    def restart_check(self) -> str | None:
+        """What would keep rouseabout from starting again as systemd starts it: `config check` of the
+        command it runs from (a new version, if one replaced it) with its configuration file; None when
+        it passes."""
+        config = self.cfg.paths.config_file
+        cmd = [*self.own_command(), *(["--config", str(config)] if config.exists() else []), "config", "check"]
+        try:
+            done = self.run_cmd(cmd, cwd=self.cfg.paths.home, env=self.plain_env(), stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=RESTART_CHECK_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"cannot run {shlex.join(cmd)}: {exc}"
+        finally:
+            self.heartbeat()
+        if done.returncode == 0:
+            return None
+        lines = f"{done.stderr or ''}\n{done.stdout or ''}".strip().splitlines()
+        return f"{shlex.join(cmd)} failed: {lines[0] if lines else f'exit code {done.returncode}'}"
+
     def tool_restart(self, project: str | None, force: bool) -> dict:
         """restart_session: the server of one started project (`project`, as list_sessions names it), or
         of every one (None). What the hub then waits for: the restarted ones and when it was asked."""
@@ -1134,12 +1197,25 @@ class Supervisor:
                 self.close_project(data)
             elif action == "restart":
                 self.restart_project(data)
+            elif action == "restart_hub":
+                self.restart_hub_request(data)
             else:
                 self.log(f"unknown request ignored: {action!r}", level="warning")
             if isinstance(data.get("id"), str):
                 self.handled.append(data["id"])
                 del self.handled[:-REJECTED_KEPT]
         return apply
+
+    def restart_hub_request(self, data: dict) -> None:
+        """restart_hub for `rouseabout mcp`: a rejection of the request when nothing happens."""
+        service, force = data.get("service", False), data.get("force", False)
+        if not isinstance(service, bool) or not isinstance(force, bool):
+            self.reject(data, "malformed request: service or force")
+            return
+        try:
+            self.restart_self(service, force)
+        except mcp.ToolError as exc:
+            self.reject(data, str(exc))
 
     def restart_project(self, data: dict) -> None:
         """`rouseabout restart` (any server, the hub included, whatever its sessions do), or, with
@@ -1216,6 +1292,13 @@ class Supervisor:
         apply = self.handle_requests()
         self.run_calls()
         now = self.clock()
+        if self.restart_at is not None and now >= self.restart_at:
+            self.restart_at = None
+            if self.restart_service:
+                self.log("stopping for restart_hub: systemd starts rouseabout again")
+                self.stopping = True  # the loop ends here, and shutdown() stops every server
+                return
+            self.restart_servers([self.hub_child], force=True)  # started again below, prepared anew
         if self.reload_requested or apply:
             self.reload_requested = False
             self.next_discovery = now + self.cfg.discovery.interval

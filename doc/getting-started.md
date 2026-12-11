@@ -63,5 +63,6 @@ Open the Claude app (or Claude desktop, or claude.ai/code): the environment **hu
 - "start work/api" (`start_session`): a few seconds later it names the new environment; pick it and start a session there
 - "what is running?" (`list_sessions`)
 - "stop work/api" (`stop_session`)
+- "restart yourself" (`restart_hub`), after you changed its settings; "restart rouseabout" (`restart_hub` with `service`), after you updated it
 
 A started project closes by itself after `idle_stop` (4 hours) without activity. Over SSH, `rouseabout open work/api` and `rouseabout close work/api` do the same. See [The hub](hub.md) for what the hub may do, and [Commands](commands.md) for the rest.

@@ -99,6 +99,48 @@ def test_server_json_of_a_broken_project(root, monkeypatch, capsys):
 real = meta.server_json
 
 
+def test_pr_body(root):
+    """The pull request's own text stays as it is; the changelog part goes at its end, or where it is."""
+    block = f"{meta.PR_START}\n## 1.3.0\n\n- New.\n{meta.PR_END}\n"
+    assert meta.pr_body("", "1.2.0", root) == block
+    assert meta.pr_body("What and why.\r\n\r\nChecked.\n\n", "1.2.0", root) == (
+        f"What and why.\n\nChecked.\n\n{block}")
+    once = meta.pr_body("Text.", "1.2.0", root)
+    assert meta.pr_body(once, "1.2.0", root) == once  # every push: nothing changes
+    (root / "CHANGELOG.md").write_text("# Changelog\n\n## 1.3.0\n\n- New.\n- Newer.\n\n## 1.2.0\n\n- Old.\n")
+    edited = once.replace("Text.", "Text, edited.") + "\nA note after it.\n"
+    assert meta.pr_body(edited, "1.2.0", root) == (
+        f"Text, edited.\n\n{meta.PR_START}\n## 1.3.0\n\n- New.\n- Newer.\n{meta.PR_END}\n\nA note after it.\n")
+    assert meta.pr_body(once, "1.3.0", root) == (  # .version not raised: no release
+        f"Text.\n\n{meta.PR_START}\nReleases nothing: `.version` stays 1.3.0.\n{meta.PR_END}\n")
+    for broken in (meta.PR_START, meta.PR_END, once + once, f"{meta.PR_END} {meta.PR_START}"):
+        with pytest.raises(meta.MetaError, match="markers of the pull request's body are broken"):
+            meta.pr_body(broken, "1.2.0", root)
+    with pytest.raises(meta.MetaError, match="exceed GitHub's 65536 characters"):
+        meta.pr_body("x" * meta.PR_BODY_MAX, "1.2.0", root)
+    (root / "CHANGELOG.md").write_text(f"## 1.3.0\n\n- New {meta.PR_END}.\n")
+    with pytest.raises(meta.MetaError, match=r"section 1\.3\.0 holds a marker"):
+        meta.pr_body("", "1.2.0", root)
+    with pytest.raises(meta.MetaError, match="base version is not a stable"):
+        meta.pr_body("", "main", root)
+
+
+def test_the_pr_body_workflow():
+    """It edits pull requests only, of this repository's branches only, and never runs their code with
+    pull_request_target; it runs again when the body is edited, and does not overwrite an edit."""
+    workflow = REPO / ".github" / "workflows" / "pr-body.yml"
+    if not workflow.exists():
+        pytest.skip("no CI files here (the source distribution leaves them out)")
+    text = workflow.read_text()
+    assert ("on:\n  pull_request:\n    branches: [main]\n    types: [opened, reopened, synchronize, edited]\n"
+            in text and "secrets." not in text)
+    assert "\n  pull_request_target:" not in text
+    assert "permissions:\n  contents: read\n  pull-requests: write\n\n" in text
+    assert "if: github.event.pull_request.head.repo.full_name == github.repository" in text
+    assert text.count("persist-credentials: false") == text.count("uses: actions/checkout@") == 2
+    assert "python -I scripts/release_meta.py pr-body" in text and "if (now !== read)" in text
+
+
 def test_main(tmp_path, capsys):
     out = tmp_path / "notes.md"
     assert meta.main(["notes", "--output", str(out)]) == 0
@@ -115,3 +157,12 @@ def test_main(tmp_path, capsys):
     assert meta.main(["server-json", "--output", str(nested)]) == 0 and nested.exists()
     (tmp_path / "file").write_text("")
     assert meta.main(["server-json", "--output", str(tmp_path / "file" / "server.json")]) == 1
+    capsys.readouterr()
+    body, updated = tmp_path / "body.md", tmp_path / "updated.md"
+    body.write_text("Why.\n")
+    assert meta.main(["pr-body", "--base", "0.0.1", "--body", str(body), "--output", str(updated)]) == 0
+    assert capsys.readouterr().out == f"pull request body: ## {meta.current()}\n"
+    written = updated.read_text()
+    assert written.startswith(f"Why.\n\n{meta.PR_START}\n## {meta.current()}\n\n") and "\n- " in written
+    assert meta.main(["pr-body", "--base", meta.current(), "--body", str(body), "--output", str(updated)]) == 0
+    assert capsys.readouterr().out == f"pull request body: Releases nothing: `.version` stays {meta.current()}.\n"

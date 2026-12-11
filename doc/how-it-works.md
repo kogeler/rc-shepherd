@@ -57,6 +57,7 @@ A server is idle when nothing its sessions started still runs, and nothing chang
 - A systemd notify unit with a watchdog: the supervisor reports readiness as soon as it takes requests (before the hub has started), then pings every second, also during long waits (stopping servers and what they left). While it starts and while it stops, each ping also extends systemd's start or stop timeout, which knows nothing of `stop_timeout`. Checking the hub's tools takes two short `claude` runs of at most 30 s each, well within the watchdog's 120 s. If it hangs, systemd restarts it, with its servers.
 - The loop sleeps on a pipe: an MCP call writes to it, and so do signals (Python's `signal.set_wakeup_fd`), whose handlers only set flags.
 - Stopping it stops every server and what they started. An invalid configuration at startup exits with code 78, and systemd does not restart it in a loop.
+- The unit restarts it whenever it exits otherwise, also with code 0: `restart_hub` with `service` stops every server and exits, and systemd starts it again 15 s later (`RestartSec`). Before it agrees, it runs `config check` with the command and configuration file systemd would start.
 - Started projects are restored after a restart of the service; after a reboot only the hub starts.
 
 ## State

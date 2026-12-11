@@ -7,6 +7,7 @@ rouseabout starts the official `claude remote-control` for your own user, on you
 - Sessions run on this machine with your user's rights. Anyone who can use your Claude account can use them.
 - Projects get a server only on request, through the hub (or `rouseabout open`). The hub is the gate: whoever controls the account can start any project it lists. Narrow `roots`, `project_marker`, `allow` and `deny` to what may be started.
 - The supervisor checks every request against discovery itself: the hub cannot name a folder that is not listed.
+- The hub cannot stop itself or rouseabout. `restart_hub` restarts its own server, or with `service` the whole service, which systemd starts again. That one is refused when rouseabout does not run as that service, when what systemd would start fails `config check`, and while a project's sessions work unless `force`, as `stop_session` is.
 
 ## The hub
 
