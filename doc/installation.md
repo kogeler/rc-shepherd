@@ -115,7 +115,7 @@ uv tool uninstall rouseabout            # or pipx uninstall rouseabout: the comm
 | `~/.local/bin/rouseabout` | The executable (the installer's, or one you put there) |
 | `~/.config/rouseabout/config.toml` | Configuration ([reference](configuration.md)) |
 | `~/.local/state/rouseabout/` | The hub's folder, its own Claude configuration and login, the setup folder |
-| `$XDG_RUNTIME_DIR/rouseabout/` | Runtime state: `state.json`, the started projects (`open.json`), the hub's settings, the lock; gone at reboot |
+| `$XDG_RUNTIME_DIR/rouseabout/` | Runtime state: `state.json`, the started projects (`open.json`), the hub's settings, the servers' ones (`memory_dir`), the lock; gone at reboot |
 | `~/.local/share/rouseabout/installer.json` | What the installer put in place (version, checksum), so that it knows its own file |
 
 Next: [Getting started](getting-started.md).

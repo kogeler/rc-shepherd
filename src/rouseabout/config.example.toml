@@ -54,6 +54,14 @@ capacity = 32
 # sessions cannot write). Claude Code reads it once: after a change, `status`
 # flags the servers and `reload --apply` restarts them.
 settings = ""
+# Folder of each project's Claude Code auto memory, absolute or ~/...
+# Fields: {name}, {parent}, {host}; created when missing. "" leaves it where
+# Claude Code keeps it. Example: "~/claude-memory/{name}". Claude Code gets
+# it as autoMemoryDirectory in a settings file that rouseabout writes for each
+# server in its runtime folder, with the contents of `settings` if set (Remote
+# Control takes one settings file). With a settings file, Remote Control no
+# longer turns on auto-compact and auto mode ahead of this machine's settings.
+memory_dir = ""
 # Claude in Chrome for new sessions: "" (machine setting), "on" or "off".
 chrome = ""
 # Name shown in the Claude apps. Fields: {name}, {parent}, {host}.

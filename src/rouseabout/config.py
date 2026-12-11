@@ -59,6 +59,7 @@ class ServerOptions:
     env: tuple[tuple[str, str], ...] = ()
     allow_bypass: bool = False
     create_session: bool = True
+    memory_dir: str = ""  # a template of the folder of Claude Code's auto memory ("" = Claude Code's own)
 
     def as_dict(self) -> dict[str, Any]:
         data = {f.name: getattr(self, f.name) for f in fields(self)}
@@ -228,6 +229,16 @@ def private_dir(folder: Path, create: bool = False) -> bool:
     return True
 
 
+def write_private(path: Path, text: str) -> None:
+    """Atomic write, mode 0600."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    tmp.replace(path)
+
+
 def expand(value: str, home: Path) -> Path:
     if value == "~" or value.startswith("~/"):
         return home / value[2:] if value != "~" else home
@@ -337,6 +348,13 @@ def _settings(home: Path):
     return check
 
 
+def _memory_dir(home: Path):
+    def check(v):
+        _template(v)  # relative, it would name a folder in each project
+        return str(_abs_path(v, home)) if v else ""
+    return check
+
+
 def _claude_bin(v):
     _str(v)
     if not v or ("/" in v and not v.startswith(("/", "~/"))):
@@ -408,6 +426,7 @@ def _server_options(table: _Table, home: Path) -> dict[str, Any]:
         "env": _env_table(home),
         "allow_bypass": _bool,
         "create_session": _bool,
+        "memory_dir": _memory_dir(home),
     }
     for key, check in specs.items():
         if key in table.data:

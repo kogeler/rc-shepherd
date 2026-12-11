@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rouseabout.config import Paths, UnsafeStateDir, private_dir
+from rouseabout.config import Paths, UnsafeStateDir, private_dir, write_private
 from rouseabout.mcp import Tool, ToolError
 
 LOGIN_NEEDED = "the hub is not logged in to Claude: run `rouseabout login`"
@@ -142,21 +142,11 @@ def settings(deny: tuple[str, ...] | list[str] = DENIED_TOOLS) -> dict[str, Any]
     }
 
 
-def _write_private(path: Path, text: str) -> None:
-    """Atomic write, mode 0600."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.unlink(missing_ok=True)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    tmp.replace(path)
-
-
 def write_settings(path: Path, deny: tuple[str, ...] | list[str] = DENIED_TOOLS) -> None:
     """Only while the hub's server is down: Claude Code reads the file once, and a server whose
     settings file changed starts no session until it is restarted."""
     private_dir(path.parent, create=True)
-    _write_private(path, json.dumps(settings(deny), indent=2))
+    write_private(path, json.dumps(settings(deny), indent=2))
 
 
 def probe(claude_bin: str, folder: Path, env: dict[str, str], settings_file: Path,
@@ -314,7 +304,7 @@ def trust_folder(config_dir: Path, folder: Path) -> None:
     if entry.get("hasTrustDialogAccepted") is True:
         return
     entry["hasTrustDialogAccepted"] = True
-    _write_private(target, json.dumps(data, indent=2))
+    write_private(target, json.dumps(data, indent=2))
 
 
 def lock(paths: Paths) -> int | None:

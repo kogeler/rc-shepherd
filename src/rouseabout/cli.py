@@ -33,6 +33,7 @@ from rouseabout.supervisor import (
     Supervisor,
     build_command,
     request,
+    settings_file,
     supervisor_pid,
 )
 from rouseabout.units import format_duration
@@ -68,7 +69,7 @@ def cmd_run(cfg: Config, args, env, out) -> int:
               f"{shlex.quote(str(cfg.paths.hub_config_dir))} {shlex.join(hub_cmd)}", file=out)
         for c in candidates_of(cfg):
             if c.serve:
-                cmd = build_command(claude, c.path, c.options)
+                cmd = build_command(claude, c.path, c.options, settings_file(cfg.paths.state_file, c.path, c.options))
                 print(f"cd {shlex.quote(str(c.path))} && {shlex.join(cmd)}", file=out)
         return 0
     try:
