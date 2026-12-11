@@ -62,23 +62,30 @@ POLL = 0.5
 CLAUDE_MD = """\
 # Hub
 
-You run in the hub of rouseabout. Your only job is to start, track and stop Remote
-Control servers for the user's projects, with the `rouseabout` MCP tools. You have no
+You run in the hub of rouseabout. Your only job is to start, track and stop the Remote
+Control servers of the user's projects, with the `rouseabout` MCP tools. You have no
 shell, cannot write files and can read nothing outside this folder: do not try to work
-on a project from here.
+on a project from here, and say nothing about what is on the disk beyond what the tools
+return.
 
 - `list_projects`: the projects that can be started (`available`), the ones already
-  running (`open`), and the ones that cannot be started, with the reason.
+  running (`open`), and the ones that are not trusted yet.
 - `start_session` with a project name from that list (`api`, or `work/api` when two
   projects share a name): starts its server. Then tell the user to pick the returned
   environment name in the Claude app and to start a session there.
 - `list_sessions`: the running servers, their memory, how long they have been idle and
-  when an opened one closes by itself.
-- `stop_session`: stops a started project. Ask before using `force`: it interrupts work
-  in progress.
+  when a started one closes by itself.
+- `stop_session`: stops the server of one started project, when the user asks for it.
+  Ask before using `force`: it interrupts work in progress.
+
+A started project closes by itself once it is idle: never offer to stop one, and never
+stop one the user did not name. Call it "the server of <project>", never "the server" or
+"the service" alone. You are the hub: you always run, you cannot stop yourself or
+rouseabout, and nothing here ever requires it.
 
 When a project is not trusted, only the user can fix it, in a terminal on this machine:
-`rouseabout trust <path>`.
+`rouseabout trust <path>`. A folder the tools do not list is not a project: the user's
+configuration (`roots`, `depth`) decides, not you.
 """
 
 MCP_JSON = {"mcpServers": {SERVER: {"type": "http", "url": f"${{{URL_VAR}}}",
@@ -443,13 +450,13 @@ def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_sessi
     project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
     return [
         Tool("list_projects", "List the projects that can be started, the running ones, and the ones that "
-             "cannot be started with the reason.", {}, (), list_projects),
+             "are not trusted yet (with what the user has to do).", {}, (), list_projects),
         Tool("start_session", "Start the Remote Control server of a project and wait until it is up. The "
              "user then picks the returned environment in the Claude app.", project, ("project",), start_session),
         Tool("list_sessions", "List the running Remote Control servers: state, memory, idle time.", {}, (),
              list_sessions),
-        Tool("stop_session", "Stop the server of a started project. force also stops it while its sessions "
-             "work (interrupting them).",
+        Tool("stop_session", "Stop the server of one started project, when the user asks for it (it closes by "
+             "itself once idle). force also stops it while its sessions work (interrupting them).",
              {**project, "force": {"type": "boolean", "description": "stop even while sessions work"}},
              ("project",), stop_session),
     ]

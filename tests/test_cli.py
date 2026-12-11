@@ -641,7 +641,8 @@ def test_local_list_projects(env, demand, kills):
     assert listing["supervisor"] == f"{client.NOT_RUNNING}: no project can be started now"
     assert [(p["name"], p["running"]) for p in listing["projects"]] == [
         ("personal/api", False), ("work/api", False), ("web", False)]
-    assert listing["cannot_start"][0]["reason"].startswith("ask the user to run `rouseabout trust ")
+    assert [p["name"] for p in listing["cannot_start"]] == ["raw"]
+    assert listing["cannot_start"][0]["reason"].startswith("not trusted yet: ask the user to run `rouseabout trust ")
     demand_state(env, [HUB, project(demand["api"], "work/api"), project(demand["api2"], "personal/api", pid=None),
                        project(demand["web"], "web", status="served manually", pid=99, since=None)])
     listing = use(tools, "list_projects")

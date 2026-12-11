@@ -10,6 +10,16 @@ Durations are written like `"90s"`, `"30m"`, `"4h"`, `"7d"` (a number counts sec
 
 A project is a folder that Claude Code trusts (in `~/.claude.json`), below one of the roots. The home folder and folders inside hidden ones (`.claude/worktrees`, `.cache`…) never are.
 
+For a folder of repositories, each of which is a project (trust each one once: `rouseabout trust ~/git/api`):
+
+```toml
+[discovery]
+roots = ["~/git"]
+depth = 1               # the folders in ~/git
+min_depth = 1           # not ~/git itself
+project_marker = ".git" # only the ones holding a .git entry
+```
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `roots` | `["~"]` | Folders that may hold projects |

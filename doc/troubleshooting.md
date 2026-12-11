@@ -18,7 +18,8 @@ rouseabout service logs -f # what the supervisor and Claude Code print
 | `not logged in to Claude: run claude auth login` | Projects' servers use your own login: `claude auth login` |
 | `Claude Code (claude) not found in …` | The service does not find `claude` in its `PATH`: run `rouseabout service install` from a shell where `claude` works, or set `claude_bin` to its absolute path |
 | `doctor`: the service runs another `claude` than your shell | Same fix, if it should use the same one |
-| A project is `skip … untrusted` | `rouseabout trust <path>` in a terminal |
+| A project is `skip … untrusted` | `rouseabout trust <path>` in a terminal. Each project needs its own: for rouseabout, trusting the folder that holds them does not cover them |
+| The hub lists none of your projects, or only their folder | By default only the folders recorded in `~/.claude.json` are projects. Point `roots` at the folder that holds them, with `depth = 1`, `min_depth = 1` and a `project_marker` ([Configuration](configuration.md#discovery-which-folders-are-projects)), then `rouseabout reload` |
 | A project is not listed at all | Check `roots`, `depth`, `min_depth`, `project_marker`, `allow`, `deny` ([Configuration](configuration.md)); `rouseabout list` shows why the others are skipped |
 | `max_servers (N) reached and no started project is idle` | Stop one (`rouseabout close`, or ask the hub), or raise `max_servers` |
 | `its sessions are working` when closing | Wait, or `close --force` (interrupts their work) |

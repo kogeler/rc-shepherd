@@ -1120,8 +1120,9 @@ def test_tools_over_http(on_demand, home):
     assert [(p["name"], p["state"], p["running"]) for p in projects["projects"]] == [
         ("alpha", "available", False), ("beta", "available", False)]
     ghost = home / "projects" / "ghost"
-    assert projects["cannot_start"] == [{"name": "ghost", "path": str(ghost),
-                                         "reason": f"ask the user to run `rouseabout trust {ghost}` in a terminal"}]
+    assert projects["cannot_start"] == [{
+        "name": "ghost", "path": str(ghost),
+        "reason": f"not trusted yet: ask the user to run `rouseabout trust {ghost}` in a terminal on this machine"}]
     s.shutdown()
 
 
@@ -1872,6 +1873,33 @@ def test_waiting_servers_cost_no_process_scan(make_sup, home, monkeypatch):
     assert scans == [{child.path}] and child.proc is not None  # once, when it is due
 
 
+def test_the_hub_is_told_what_it_must_never_suggest():
+    """It always runs: it offers to stop nothing, and names whose server it talks about."""
+    text = " ".join(hubmod.CLAUDE_MD.split())
+    for phrase in ("never offer to stop one", "never stop one the user did not name",
+                   'never "the server" or "the service" alone', "you always run",
+                   "you cannot stop yourself or rouseabout", "say nothing about what is on the disk"):
+        assert phrase in text, phrase
+    stop = next(t for t in hubmod.HubTools(sup=None).tools() if t.name == "stop_session")
+    assert "when the user asks for it" in stop.description
+
+
+def test_list_projects_names_only_what_the_user_can_act_on(on_demand, projects, home):
+    """Folders that are gone, left out by the configuration or the home folder are not for a chat: a
+    hub that reads them out sounds as if the user's projects were missing."""
+    projects.data[str(home / "projects" / "gone")] = {"hasTrustDialogAccepted": True}
+    projects.data[str(home)] = {"hasTrustDialogAccepted": False}
+    projects.add("old-archive")
+    projects.write()
+    s = on_demand('[discovery]\ndeny = ["*-archive"]\n')
+    reasons = {c.name: c.reason for c in sv.discover(s.cfg)}
+    assert reasons["gone"] == "missing directory" and reasons["old-archive"].startswith("deny")
+    assert reasons[home.name].startswith("home folder")
+    listing = s.tool_projects()
+    assert [p["name"] for p in listing["projects"]] == ["alpha", "beta"]
+    assert [p["name"] for p in listing["cannot_start"]] == ["ghost"]  # untrusted: the user can trust it
+
+
 def test_hints_are_quoted_for_the_shell(on_demand, projects, home):
     projects.add("my app")
     projects.add("raw one", trust=False)
@@ -1879,8 +1907,8 @@ def test_hints_are_quoted_for_the_shell(on_demand, projects, home):
     listed = {p["name"]: p for p in s.tool_projects()["projects"]}
     blocked = {p["name"]: p for p in s.tool_projects()["cannot_start"]}
     assert "my app" in listed
-    assert blocked["raw one"]["reason"] == (f"ask the user to run `rouseabout trust '{home / 'projects' / 'raw one'}'` "
-                                            "in a terminal")
+    assert blocked["raw one"]["reason"] == ("not trusted yet: ask the user to run `rouseabout trust "
+                                            f"'{home / 'projects' / 'raw one'}'` in a terminal on this machine")
     from rouseabout.discovery import discover
     reasons = {c.name: c.reason for c in discover(s.cfg)}
     assert reasons["my app"] == "available: rouseabout open 'my app'"
