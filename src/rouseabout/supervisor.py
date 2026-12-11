@@ -206,6 +206,8 @@ class Child:
     next_idle_check: float = 0.0
     memory: int | None = None
     next_memory: float = 0.0
+    idle_since: float | None = None  # wall time since which its sessions are idle, as last read
+    next_idle_read: float = 0.0
     is_hub: bool = False
     label: str = ""
     server_id: str = ""  # SERVER_VAR of its current (or last) start: marks every process it starts
@@ -354,6 +356,7 @@ class Supervisor:
         child.running_options = child.options
         child.started_at = self.clock()
         child.started_wall = self.wall()
+        child.next_memory = child.next_idle_read = 0.0  # both are read at the next state
         child.status = "running"
         child.claude = claude
         child.outdated = False
@@ -846,20 +849,9 @@ class Supervisor:
             raise mcp.ToolError(str(exc)) from None
 
     def tool_projects(self) -> dict:
-        projects, blocked = [], []
-        for c in self._candidates():
-            if c.eligible:
-                child = self.children.get(c.path)
-                entry = {"name": c.label, "path": str(c.path), "state": c.state,
-                         "running": child is not None and (child.proc is not None or child.external_pid is not None)}
-                if child is not None and child.proc is None and child.external_pid is not None:
-                    entry["started_by_hand"] = True
-                projects.append(entry)
-            else:
-                fix = f"ask the user to run `rouseabout trust {shlex.quote(str(c.path))}` in a terminal" \
-                    if c.reason.startswith("untrusted") else c.reason
-                blocked.append({"name": c.label, "path": str(c.path), "reason": fix})
-        return {"projects": projects, "cannot_start": blocked}
+        serving = {c.path: c.proc is None for c in self.children.values()
+                   if c.proc is not None or c.external_pid is not None}
+        return projects_listing(self._candidates(), serving)
 
     def tool_open(self, project: str) -> dict:
         candidates = self._candidates()
@@ -892,30 +884,7 @@ class Supervisor:
         return "starting"
 
     def tool_sessions(self) -> dict:
-        servers = []
-        idle_stop = self.cfg.supervisor.idle_stop
-        marks = self.marks()
-        for c in sorted(self.children.values(), key=lambda c: str(c.path)):
-            idle = self.idle_for(c, marks) if c.proc is not None else None
-            opened = c.path in self.opened and not c.is_hub
-            entry = {"name": c.label or c.name, "path": str(c.path), "state": "hub" if c.is_hub else "open",
-                     "environment": c.environment,
-                     "status": c.status, "pid": c.proc.pid if c.proc else c.external_pid,
-                     "up_seconds": round(self.wall() - c.started_wall) if c.proc else None,
-                     "memory_mib": c.memory // 2**20 if c.memory else None,
-                     "idle_seconds": None if idle is None else round(idle),
-                     "working": c.proc is not None and idle is None,
-                     # the Claude Code it runs: an older one until it restarts after an update
-                     "claude_version": c.claude.version or None if c.proc and c.claude else None,
-                     "outdated": c.proc is not None and c.outdated}
-            if c.proc is None and c.external_pid is not None:
-                entry["started_by_hand"] = True
-            if opened and idle_stop is not None:
-                entry["closes_in_seconds"] = None if idle is None else max(round(idle_stop - idle), 0)
-            servers.append(entry)
-        claude = ({"path": self.claude_found.path, "version": self.claude_found.version} if self.claude_found
-                  else {"error": self.claude_error} if self.claude_error else None)
-        return {"claude": claude, "sessions": servers}
+        return sessions_listing(self.snapshot(fresh_idle=True), self.wall())
 
     def tool_stop(self, project: str, force: bool) -> dict:
         paths = list(self.children)
@@ -1025,6 +994,7 @@ class Supervisor:
             pid = child.external_pid
             if child.proc is None and pid is not None and procscan.cwd_of(pid, self.proc_root) != str(child.path):
                 child.external_pid = None
+                child.status = "pending"
                 child.next_start = now
         due = [c for c in self.children.values() if c.proc is None and c.external_pid is None and now >= c.next_start]
         if any(not c.is_hub for c in due):
@@ -1066,14 +1036,16 @@ class Supervisor:
         self.launch_due()
         self.write_state()
 
-    def refresh_memory(self, child: Child, marks) -> int | None:
+    def refresh_memory(self, child: Child, marks, now: float) -> int | None:
         """The memory of a running server, its sessions and all they started (also what left its
-        process tree), read at most every MEMORY_EVERY. `marks()` gives Supervisor.marks."""
+        process tree), read at most every MEMORY_EVERY. `marks()` gives Supervisor.marks; `now`
+        is the clock of the state it is read for (as for refresh_idle: both fall on the same
+        states, which look at /proc once)."""
         pid = child.proc.pid if child.proc else child.external_pid
         if pid is None:
             child.memory = None
-        elif self.clock() >= child.next_memory:
-            child.next_memory = self.clock() + MEMORY_EVERY
+        elif now >= child.next_memory:
+            child.next_memory = now + MEMORY_EVERY
             also = [p for p, (server, _sid) in marks().items() if server == child.server_id] if child.proc else []
             child.memory = procscan.memory_of(pid, self.proc_root, also)
         return child.memory
@@ -1085,17 +1057,35 @@ class Supervisor:
         options = child.running_options
         return child.proc is not None and options is not None and settings_stamp(options) != child.settings_stamp
 
-    def write_state(self) -> None:
+    def refresh_idle(self, child: Child, marks, now: float, fresh: bool = False) -> float | None:
+        """Since when (wall time) a running server's sessions are idle, None while they work; read
+        every IDLE_CHECK_EVERY, and now when `fresh`. `marks()` gives Supervisor.marks, `now` the
+        clock of the state it is read for."""
+        due = now >= child.next_idle_read
+        if child.proc is None:
+            child.idle_since = None
+        elif fresh or due:
+            if due:
+                child.next_idle_read = now + IDLE_CHECK_EVERY
+            idle = self.idle_for(child, marks())
+            child.idle_since = None if idle is None else self.wall() - idle
+        if child.idle_since is None:
+            return None
+        # Asked for again since the last reading: idle since then at the earliest.
+        return max(child.idle_since, self.opened.get(child.path, 0.0))
+
+    def snapshot(self, fresh_idle: bool = False) -> dict:
+        """The state file's content; `fresh_idle` reads every server's idle time now."""
         now_mono, now_wall = self.clock(), self.wall()
         names = labels(list(self.children))
         found: list[dict] = []
 
-        def marks():  # read once, and only when a memory reading is due
+        def marks():  # read once, and only when a memory or idle reading is due
             if not found:
                 found.append(self.marks())
             return found[0]
 
-        state = {
+        return {
             "pid": os.getpid(),
             "updated_at": now_wall,
             "config_file": str(self.cfg.paths.config_file),
@@ -1123,11 +1113,15 @@ class Supervisor:
                     "settings_changed": self.settings_changed(c),
                     "claude_version": c.claude.version if c.proc and c.claude else None,
                     "outdated": c.proc is not None and c.outdated,
-                    "memory": self.refresh_memory(c, marks),
+                    "memory": self.refresh_memory(c, marks, now_mono),
+                    "idle_since": self.refresh_idle(c, marks, now_mono, fresh_idle),
                 }
                 for c in sorted(self.children.values(), key=lambda c: str(c.path))
             ],
         }
+
+    def write_state(self) -> None:
+        state = self.snapshot()
         path = self.cfg.paths.state_file
         private_dir(path.parent, create=True)
         tmp = path.with_suffix(".tmp")
@@ -1186,6 +1180,53 @@ class Supervisor:
 
     def _on_reload(self, *_):
         self.reload_requested = True
+
+
+def projects_listing(candidates: list, serving: dict[Path, bool]) -> dict:
+    """What list_projects returns. `serving`: the folders a running server serves, True for a
+    Remote Control started by hand."""
+    projects, blocked = [], []
+    for c in candidates:
+        if c.eligible:
+            entry = {"name": c.label, "path": str(c.path), "state": c.state, "running": c.path in serving}
+            if serving.get(c.path):
+                entry["started_by_hand"] = True
+            projects.append(entry)
+        else:
+            fix = f"ask the user to run `rouseabout trust {shlex.quote(str(c.path))}` in a terminal" \
+                if c.reason.startswith("untrusted") else c.reason
+            blocked.append({"name": c.label, "path": str(c.path), "reason": fix})
+    return {"projects": projects, "cannot_start": blocked}
+
+
+def sessions_listing(state: dict, now: float) -> dict:
+    """What list_sessions returns, from a state (Supervisor.snapshot, or the state file) at wall time `now`."""
+    idle_stop = state.get("idle_stop")
+    sessions = []
+    for p in state.get("projects") or []:
+        if not isinstance(p, dict):
+            continue
+        since = p.get("since")
+        by_hand = p.get("status") == "served manually" and p.get("pid") is not None
+        known = "idle_since" in p  # a supervisor before 0.10.0 does not say
+        idle_since = p.get("idle_since") if since is not None else None
+        idle = None if idle_since is None else max(now - idle_since, 0.0)
+        entry = {"name": p.get("label") or p.get("name"), "path": p.get("path"),
+                 "state": "hub" if p.get("hub") else "open", "environment": p.get("environment"),
+                 "status": p.get("status"), "pid": p.get("pid"),
+                 "up_seconds": round(now - since) if since is not None else None,
+                 "memory_mib": p["memory"] // 2**20 if p.get("memory") else None,
+                 "idle_seconds": None if idle is None else round(idle),
+                 "working": since is not None and idle_since is None if known else None,
+                 # the Claude Code it runs: an older one until it restarts after an update
+                 "claude_version": p.get("claude_version") or None,
+                 "outdated": bool(p.get("outdated"))}
+        if by_hand:
+            entry["started_by_hand"] = True
+        if p.get("opened_at") is not None and not p.get("hub") and idle_stop is not None:
+            entry["closes_in_seconds"] = None if idle is None else max(round(idle_stop - idle), 0)
+        sessions.append(entry)
+    return {"claude": state.get("claude"), "sessions": sessions}
 
 
 def request(state_file: Path, payload: dict) -> str:

@@ -13,7 +13,8 @@ mode uses its own temporary home folder, configuration and state.
               `open` and `close` start and stop a project (whose session runs a command in a
               process session of its own, as Claude Code does), a killed server or supervisor
               leaves nothing behind, SIGTERM stops everything; then the hub's MCP tools (with
-              the token the fake hub received) start and stop a project;
+              the token the fake hub received) start and stop a project, and so do the same
+              tools over stdio (`rouseabout mcp`, as an MCP client of the machine runs it);
   --systemd   `run` as a transient notify unit with a watchdog (systemd-run --user), and a
               configuration reload through the unit's main process;
   --service   `service install` writes and starts the real rouseabout.service of this
@@ -337,8 +338,40 @@ def on_demand(exe: Path, root: Path) -> None:
             fail(f"list_sessions: {served}")
         tool(url, token, "stop_session", project="smoke-app", force=True)
         print("ok hub MCP tools: list_projects, start_session, list_sessions, stop_session")
+        stdio_tools(exe, box, env)
     finally:
         stop(supervisor)
+
+
+def stdio_tools(exe: Path, box: Sandbox, env: dict[str, str]) -> None:
+    """`rouseabout mcp`: the same tools over stdio, through the running supervisor's state and requests."""
+    calls = [("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                             "clientInfo": {"name": "smoke", "version": "1"}}),
+             ("tools/list", {}),
+             ("tools/call", {"name": "start_session", "arguments": {"project": "smoke-app"}}),
+             ("tools/call", {"name": "list_sessions", "arguments": {}}),
+             ("tools/call", {"name": "stop_session", "arguments": {"project": "smoke-app", "force": True}})]
+    lines = [json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params})
+             for n, (method, params) in enumerate(calls, 1)]
+    lines.insert(1, json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    done = run([exe, "mcp", "--config", box.config], env=env, input="\n".join(lines) + "\n", timeout=120)
+    answers = [json.loads(line) for line in done.stdout.splitlines()]  # nothing but MCP messages
+    if [a.get("id") for a in answers] != [1, 2, 3, 4, 5] or done.stderr:
+        fail(f"rouseabout mcp answered:\n{done.stdout}{done.stderr}")
+    names = [t["name"] for t in answers[1]["result"]["tools"]]
+    if names != ["list_projects", "start_session", "list_sessions", "stop_session"]:
+        fail(f"rouseabout mcp: unexpected tools: {names}")
+    values = []
+    for answer in answers[2:]:
+        result = answer.get("result") or {}
+        if result.get("isError") is not False:
+            fail(f"rouseabout mcp: {answer}")
+        values.append(json.loads(result["content"][0]["text"]))
+    started, sessions, stopped = values
+    if started["status"] != "running" or [s["name"] for s in sessions["sessions"]] != ["hub", "smoke-app"] \
+            or stopped["status"] != "stopped":
+        fail(f"rouseabout mcp: {values}")
+    print("ok rouseabout mcp: start_session, list_sessions, stop_session over stdio")
 
 
 def systemd(exe: Path, root: Path) -> None:

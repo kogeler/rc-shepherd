@@ -1,5 +1,7 @@
 # rouseabout
 
+<!-- mcp-name: io.github.kogeler/rouseabout -->
+
 **Start any of your Claude Code projects from your phone.**
 
 One always-on Remote Control environment, the **hub**, in the Claude app. Ask it to start a project, pick the new environment a few seconds later, and work. Idle projects close by themselves.
@@ -8,9 +10,9 @@ One always-on Remote Control environment, the **hub**, in the Claude app. Ask it
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Coverage 100%](https://img.shields.io/badge/coverage-100%25-brightgreen)
 ![Dependencies: Python standard library only](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/kogeler/rouseabout/blob/main/LICENSE)
 
-![rouseabout demo: install, login, service install, list, open, status](doc/assets/demo.svg)
+![rouseabout demo: install, login, service install, list, open, status](https://raw.githubusercontent.com/kogeler/rouseabout/main/doc/assets/demo.svg)
 
 ## Why
 
@@ -25,10 +27,10 @@ One always-on Remote Control environment, the **hub**, in the Claude app. Ask it
 
 ## Quick start
 
-Needs Linux with systemd and [Claude Code](https://code.claude.com/docs/en/setup) on a plan with Remote Control; Python 3.11+, or the [standalone executable](doc/installation.md#the-standalone-executable).
+Needs Linux with systemd and [Claude Code](https://code.claude.com/docs/en/setup) on a plan with Remote Control; Python 3.11+, or the [standalone executable](https://github.com/kogeler/rouseabout/blob/main/doc/installation.md#the-standalone-executable).
 
 ```bash
-git clone https://github.com/kogeler/rouseabout && sh rouseabout/install.sh
+uv tool install rouseabout       # or: pipx install rouseabout, or a clone's install.sh
 rouseabout login                 # once: the hub's own Claude login
 rouseabout trust ~/projects/api  # once per project: accept Claude Code's trust prompt
 rouseabout service install       # start it, now and at every boot
@@ -36,25 +38,27 @@ rouseabout service install       # start it, now and at every boot
 
 Then open the Claude app, pick **hub**, and say "start api".
 
+The same four tools are there for MCP clients on the machine (Claude Code in a terminal, other agents): `rouseabout mcp` serves them over stdio, through the running service. See [The hub](https://github.com/kogeler/rouseabout/blob/main/doc/hub.md).
+
 ## Documentation
 
 | | |
 | --- | --- |
-| [Installation](doc/installation.md) | `install.sh`, the standalone executable, the service, uninstalling |
-| [Getting started](doc/getting-started.md) | Logging in, trusting projects, choosing roots, the first session from the phone |
-| [The hub](doc/hub.md) | What the hub can do and how it is locked down |
-| [Configuration](doc/configuration.md) | Every key of `config.toml` |
-| [Commands](doc/commands.md) | The command line |
-| [How it works](doc/how-it-works.md) | Supervisor, discovery, idle detection, updates, process tracking |
-| [Security](doc/security.md) | The security design |
-| [Troubleshooting](doc/troubleshooting.md) | `doctor`, common problems, limitations |
-| [Usage and terms](doc/usage-and-terms.md) | Anthropic's terms, and when you do not need rouseabout |
-| [Development](doc/development.md) | Tests, builds, releases, CI |
+| [Installation](https://github.com/kogeler/rouseabout/blob/main/doc/installation.md) | PyPI, `install.sh`, the standalone executable, the service, uninstalling |
+| [Getting started](https://github.com/kogeler/rouseabout/blob/main/doc/getting-started.md) | Logging in, trusting projects, choosing roots, the first session from the phone |
+| [The hub](https://github.com/kogeler/rouseabout/blob/main/doc/hub.md) | What the hub can do, how it is locked down, `rouseabout mcp` |
+| [Configuration](https://github.com/kogeler/rouseabout/blob/main/doc/configuration.md) | Every key of `config.toml` |
+| [Commands](https://github.com/kogeler/rouseabout/blob/main/doc/commands.md) | The command line |
+| [How it works](https://github.com/kogeler/rouseabout/blob/main/doc/how-it-works.md) | Supervisor, discovery, idle detection, updates, process tracking |
+| [Security](https://github.com/kogeler/rouseabout/blob/main/doc/security.md) | The security design |
+| [Troubleshooting](https://github.com/kogeler/rouseabout/blob/main/doc/troubleshooting.md) | `doctor`, common problems, limitations |
+| [Usage and terms](https://github.com/kogeler/rouseabout/blob/main/doc/usage-and-terms.md) | Anthropic's terms, and when you do not need rouseabout |
+| [Development](https://github.com/kogeler/rouseabout/blob/main/doc/development.md) | Tests, builds, releases, CI |
 
-Working on the code with an AI agent? Start at [AGENTS.md](AGENTS.md).
+Working on the code with an AI agent? Start at [AGENTS.md](https://github.com/kogeler/rouseabout/blob/main/AGENTS.md).
 
 > **Unofficial.** rouseabout is an independent community project, not affiliated with, endorsed by or supported by Anthropic. It runs the official, unmodified Claude Code CLI with your own account. "Claude" and "Claude Code" are trademarks of Anthropic.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/kogeler/rouseabout/blob/main/LICENSE)

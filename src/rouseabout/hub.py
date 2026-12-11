@@ -26,6 +26,7 @@ import subprocess
 import termios
 import time
 import tty
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ LOCK_NAME = "hub.lock"  # in the hub's data folder: who may write its files now
 SERVER = "rouseabout"  # the MCP server's name in .mcp.json and in permission rules
 URL_VAR, TOKEN_VAR = "ROUSEABOUT_MCP_URL", "ROUSEABOUT_MCP_TOKEN"
 TOOL_NAMES = ("list_projects", "start_session", "list_sessions", "stop_session")
+Run = Callable[[dict[str, Any]], Any]  # what a tool runs, given its checked arguments
 # Denied whatever the probe below reports (some exist only in some versions or setups).
 DENIED_TOOLS = ("Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
                 "Agent", "Task", "SendMessage", "ListAgents", "Workflow", "Skill", "CronCreate",
@@ -435,6 +437,36 @@ def _reap(pid: int) -> None:
         os.waitpid(pid, 0)
 
 
+def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_session: Run) -> list[Tool]:
+    """The four tools (TOOL_NAMES): the hub's MCP server runs them in the supervisor (HubTools),
+    `rouseabout mcp` through the supervisor's state file and requests (client.LocalTools)."""
+    project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
+    return [
+        Tool("list_projects", "List the projects that can be started, the running ones, and the ones that "
+             "cannot be started with the reason.", {}, (), list_projects),
+        Tool("start_session", "Start the Remote Control server of a project and wait until it is up. The "
+             "user then picks the returned environment in the Claude app.", project, ("project",), start_session),
+        Tool("list_sessions", "List the running Remote Control servers: state, memory, idle time.", {}, (),
+             list_sessions),
+        Tool("stop_session", "Stop the server of a started project. force also stops it while its sessions "
+             "work (interrupting them).",
+             {**project, "force": {"type": "boolean", "description": "stop even while sessions work"}},
+             ("project",), stop_session),
+    ]
+
+
+def started(project: str, environment: str | None, already_open: bool) -> dict[str, Any]:
+    """What start_session returns once the server is up."""
+    return {"project": project, "environment": environment, "already_open": already_open, "status": "running",
+            "next": "pick this environment in the Claude app and start a session there"}
+
+
+def still_starting(project: str, environment: str | None) -> dict[str, Any]:
+    """What start_session returns when the server is not up after START_WAIT."""
+    return {"project": project, "environment": environment, "status": "starting",
+            "next": "not up yet: check list_sessions in a moment"}
+
+
 class HubTools:
     """The MCP tools, run against a Supervisor (through its loop: see Supervisor.submit)."""
 
@@ -442,21 +474,9 @@ class HubTools:
         self.sup, self.sleep, self.clock = sup, sleep, clock
 
     def tools(self) -> list[Tool]:
-        project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
-        return [
-            Tool("list_projects", "List the projects that can be started, the running ones, and the ones that "
-                 "cannot be started with the reason.", {}, (), lambda a: self.sup.submit(self.sup.tool_projects)),
-            Tool("start_session", "Start the Remote Control server of a project and wait until it is up. The "
-                 "user then picks the returned environment in the Claude app.", project, ("project",),
-                 self.start),
-            Tool("list_sessions", "List the running Remote Control servers: state, memory, idle time.", {}, (),
-                 lambda a: self.sup.submit(self.sup.tool_sessions)),
-            Tool("stop_session", "Stop the server of a started project. force also stops it while its sessions "
-                 "work (interrupting them).",
-                 {**project, "force": {"type": "boolean", "description": "stop even while sessions work"}},
-                 ("project",), lambda a: self.sup.submit(lambda: self.sup.tool_stop(a["project"],
-                                                                                    a.get("force", False)))),
-        ]
+        sup = self.sup
+        return tools(lambda a: sup.submit(sup.tool_projects), self.start, lambda a: sup.submit(sup.tool_sessions),
+                     lambda a: sup.submit(lambda: sup.tool_stop(a["project"], a.get("force", False))))
 
     def start(self, arguments: dict[str, Any]) -> dict[str, Any]:
         opened = self.sup.submit(lambda: self.sup.tool_open(arguments["project"]))
@@ -464,12 +484,9 @@ class HubTools:
         while True:
             status = self.sup.submit(lambda: self.sup.tool_ready(opened["path"], opened["asked"]))
             if status == "ready":
-                return {"project": opened["project"], "environment": opened["environment"],
-                        "already_open": opened["already_open"], "status": "running",
-                        "next": "pick this environment in the Claude app and start a session there"}
+                return started(opened["project"], opened["environment"], opened["already_open"])
             if status != "starting":
                 raise ToolError(f"{opened['project']}: {status}")
             if self.clock() >= deadline:
-                return {"project": opened["project"], "environment": opened["environment"], "status": "starting",
-                        "next": "not up yet: check list_sessions in a moment"}
+                return still_starting(opened["project"], opened["environment"])
             self.sleep(POLL)

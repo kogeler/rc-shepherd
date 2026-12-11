@@ -14,6 +14,16 @@ Open items only.
   sessions get only `Read` and the four MCP tools, cannot read outside their folder,
   load `CLAUDE.md`, and run from the read-only folder with their own configuration.)
 
+- [ ] After the first release that goes to PyPI (0.10.0): check the PyPI page (the README
+  renders, the demo image shows), the files' attestations, `uv tool install rouseabout`
+  in a clean environment, and the MCP Registry entry
+  (`https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.kogeler/rouseabout`).
+  On the GitHub environment `pypi` (the release workflow creates it at its first run),
+  restrict the deployment branches to `main` (PyPI trusts the workflow file and the
+  environment, whatever the branch), and consider required reviewers.
+- [ ] Try `rouseabout mcp` from a real MCP client (`claude mcp add rouseabout -- rouseabout
+  mcp`): the four tools, and `uvx rouseabout mcp` once the package is on PyPI.
+
 ## Optional: architectural changes (only if the tool proves useful)
 
 Each item here means a large rewrite.

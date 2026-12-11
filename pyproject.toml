@@ -15,7 +15,8 @@ authors = [{ name = "kogeler" }]
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
-keywords = ["claude", "claude-code", "remote-control", "systemd", "supervisor", "self-hosted"]
+keywords = ["claude", "claude-code", "remote-control", "mcp", "mcp-server", "model-context-protocol", "systemd",
+            "supervisor", "self-hosted"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
@@ -34,6 +35,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/kogeler/rouseabout"
+Repository = "https://github.com/kogeler/rouseabout"
+Documentation = "https://github.com/kogeler/rouseabout/blob/main/doc/README.md"
+Issues = "https://github.com/kogeler/rouseabout/issues"
 Changelog = "https://github.com/kogeler/rouseabout/blob/main/CHANGELOG.md"
 Security = "https://github.com/kogeler/rouseabout/security/policy"
 
@@ -51,6 +55,13 @@ packages = ["src/rouseabout"]
 
 [tool.hatch.build.targets.wheel.force-include]
 ".version" = "rouseabout/.version"
+
+# What the source distribution holds (hatchling adds .gitignore and PKG-INFO), and nothing else of
+# the checkout (no tmp/, no agent or CI files): enough to build the wheel by itself, to run the
+# tests and to read the documentation.
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "scripts", "doc", "requirements", "install.sh", "README.md", "CHANGELOG.md",
+                "SECURITY.md", "LICENSE", ".version", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

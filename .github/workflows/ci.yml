@@ -314,6 +314,57 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  # The wheel and the sdist that the release publishes to PyPI, built once here, and the
+  # MCP Registry entry that points to them.
+  package:
+    name: Python package
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Build the wheel and the sdist
+        run: |
+          python -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" install --require-hashes --only-binary :all: -r requirements/build.txt
+          "$RUNNER_TEMP/build/bin/python" -m hatchling build -d dist
+      # Metadata, contents, the same wheel from the sdist, then the wheel installed without an
+      # index: --version and `rouseabout mcp` over stdio.
+      - name: Check and smoke-test them
+        run: python -I scripts/smoke_package.py dist --build-python "$RUNNER_TEMP/build/bin/python"
+      - name: Validate the MCP Registry entry
+        env:
+          # Keep in step with release.yml (tests/test_package.py compares them).
+          MCP_PUBLISHER_VERSION: 1.8.9
+          MCP_PUBLISHER_SHA256: 4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8
+        run: |
+          archive=mcp-publisher_linux_amd64.tar.gz
+          curl -sSfLo "$RUNNER_TEMP/$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/$archive"
+          echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
+          python -I scripts/release_meta.py server-json --output "$RUNNER_TEMP/server.json"
+          # The registry itself validates it: its being slow or down for a moment is no verdict.
+          for attempt in 1 2 3; do
+            if timeout 60 "$RUNNER_TEMP/mcp-publisher" validate "$RUNNER_TEMP/server.json"; then exit 0; fi
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          echo "::error::the MCP Registry did not validate server.json (see the lines above)"
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-package
+          path: |
+            dist/rouseabout-*.whl
+            dist/rouseabout-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   # Writes only release metadata and already smoke-tested files; never checks out or
   # runs pull request code with the write token.
   candidate:
@@ -358,7 +409,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [test, install, security, actionlint, dependency-review, codeql, version, standalone]
+    needs: [test, install, security, actionlint, dependency-review, codeql, version, standalone, package]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

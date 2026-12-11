@@ -1,10 +1,13 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
-"""A minimal MCP server (streamable HTTP, JSON responses) on 127.0.0.1 for the hub's sessions.
+"""A minimal MCP server, standard library only, with two transports.
 
-Only the standard library: one JSON-RPC message per POST, answered with one JSON object.
-Every request must carry the bearer token that the supervisor gave the hub server, and
-come for 127.0.0.1 or localhost (no other Host or Origin: DNS rebinding).
+- Streamable HTTP (JSON responses) on 127.0.0.1, for the hub's sessions: one JSON-RPC message
+  per POST, answered with one JSON object. Every request must carry the bearer token that the
+  supervisor gave the hub server, and come for 127.0.0.1 or localhost (no other Host or Origin:
+  DNS rebinding).
+- stdio (`rouseabout mcp`), for the MCP clients of this machine: one JSON-RPC message per line,
+  on the standard input and output of the process that the client started.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import threading
 from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, BinaryIO
 
 from rouseabout import __version__
 
@@ -97,6 +100,63 @@ def handle(message: Any, tools: dict[str, Tool], instructions: str = "") -> dict
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+def _refuse_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
+def parse(data: bytes | str) -> Any:
+    """A JSON message; ValueError when it is not one. NaN and Infinity, which Python reads, would
+    come back in an answer that no JSON parser takes; nesting too deep for Python is no message."""
+    try:
+        return json.loads(data, parse_constant=_refuse_constant)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+def _answer_one(message: Any, tools: dict[str, Tool], instructions: str, log) -> dict[str, Any] | None:
+    try:
+        return handle(message, tools, instructions)
+    except Exception as exc:  # a bug must not end the server silently: report it to the caller
+        if log:
+            log(f"MCP request failed: {exc!r}", level="error")
+        return _error(message.get("id") if isinstance(message, dict) else None, -32603, "internal error")
+
+
+def answer(message: Any, tools: dict[str, Tool], instructions: str = "",
+           log=None) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """The answer to a message, or None when it needs none. A batch (the 2025-03-26 revision has
+    them) is answered message by message, with the list of the answers due."""
+    if not isinstance(message, list):
+        return _answer_one(message, tools, instructions, log)
+    if not message:
+        return _error(None, -32600, "invalid request")
+    answers = [a for a in (_answer_one(item, tools, instructions, log) for item in message) if a is not None]
+    return answers or None
+
+
+def serve_stdio(tools: list[Tool], instructions: str, inp: BinaryIO, out: BinaryIO, log=None) -> None:
+    """Answer the JSON-RPC messages read from `inp`, one per line, on `out`, until the input ends
+    (the client stopped or closed it). Nothing else may be written to `out`. One message at a
+    time: a call that waits (start_session, up to 30 s) delays the next answer. BrokenPipeError
+    when the client stopped reading."""
+    by_name = {tool.name: tool for tool in tools}
+    while line := inp.readline(MAX_BODY + 1):
+        if len(line) > MAX_BODY:  # as over HTTP; the rest of the line is skipped
+            while not line.endswith(b"\n") and (line := inp.readline(MAX_BODY + 1)):
+                pass
+            response: Any = _error(None, -32600, "message too large")
+        elif not line.strip():
+            continue
+        else:
+            try:
+                response = answer(parse(line), by_name, instructions, log)
+            except ValueError:
+                response = _error(None, -32700, "parse error")
+        if response is not None:
+            out.write(json.dumps(response).encode() + b"\n")
+            out.flush()
+
+
 class McpServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -151,7 +211,7 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass  # the journal gets the supervisor's own lines only
 
-    def _send(self, status: int, body: dict[str, Any] | None = None) -> None:
+    def _send(self, status: int, body: dict[str, Any] | list[dict[str, Any]] | None = None) -> None:
         data = json.dumps(body).encode() if body is not None else b""
         # Refused before its body was read: the rest of the connection cannot be trusted to be a request.
         close = status >= 400
@@ -200,18 +260,13 @@ class _Handler(BaseHTTPRequestHandler):
         if not 0 <= length <= MAX_BODY:
             return self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         try:
-            message = json.loads(self.rfile.read(length))
+            message = parse(self.rfile.read(length))
         except ValueError:
             return self._send(HTTPStatus.BAD_REQUEST, _error(None, -32700, "parse error"))
         except OSError:  # silent for READ_TIMEOUT, or gone
             self.close_connection = True
             return None
-        try:
-            response = handle(message, self.server.tools, self.server.instructions)
-        except Exception as exc:  # a bug must not kill the thread silently: report it to the caller
-            if self.server.log:
-                self.server.log(f"MCP request failed: {exc!r}", level="error")
-            response = _error(message.get("id") if isinstance(message, dict) else None, -32603, "internal error")
+        response = answer(message, self.server.tools, self.server.instructions, self.server.log)
         if response is None:
             return self._send(HTTPStatus.ACCEPTED)
         return self._send(HTTPStatus.OK, response)

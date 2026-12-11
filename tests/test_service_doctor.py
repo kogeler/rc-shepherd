@@ -60,10 +60,13 @@ def test_inside_unit(outside, inside, tmp_path):
 def test_install_writes_unit_and_starts(env, outside):
     run = FakeRun({LINGER: (0, "yes\n")})
     out = io.StringIO()
-    assert service.install(env, out, run=run, cgroup_file=outside) == 0
+    # Its own command, as if installed to stay: wherever the tests' Python is (a cache would be refused).
+    command = service.own_command("/opt/rouseabout/bin/python", frozen=False)
+    assert service.own_command()[0] == sys.executable
+    assert service.install(env, out, run=run, command=command, cgroup_file=outside) == 0
     unit = service.unit_path(env).read_text()
     assert 'Environment="PATH=/usr/bin:/bin"' in unit
-    assert f'ExecStart="{sys.executable}" "-P" "-m" "rouseabout" "run"' in unit
+    assert 'ExecStart="/opt/rouseabout/bin/python" "-P" "-m" "rouseabout" "run"' in unit
     assert run.calls[-1] == ["systemctl", "--user", "restart", service.UNIT_NAME]
     assert "warning" not in out.getvalue() and "installed and started" in out.getvalue()
 
@@ -204,6 +207,42 @@ def test_install_warns_about_an_unsafe_path(env, inside, tmp_path):
     assert service.install(env, out, run=run, command=PY, path_env="/usr/bin:.", start=False, cgroup_file=inside) == 0
     assert "warning: PATH: . is relative: programs are looked up from the current folder; " \
            "set a safe one with --path" in out.getvalue()
+
+
+def test_cache_folder():
+    env = {"HOME": "/home/me"}
+    uvx = "/home/me/.cache/uv/archive-v0/AbC/bin/python"
+    assert service.cache_folder(uvx, env) == Path("/home/me/.cache")
+    assert service.cache_folder(uvx, {**env, "XDG_CACHE_HOME": "/var/cache/me"}) == Path("/home/me/.cache")
+    assert service.cache_folder("/var/cache/me/x/python", {**env, "XDG_CACHE_HOME": "/var/cache/me"}) == \
+        Path("/var/cache/me")
+    assert service.cache_folder("/srv/uv/archive-v0/x/bin/python", {**env, "UV_CACHE_DIR": "/srv/uv"}) == \
+        Path("/srv/uv")
+    assert service.cache_folder("/home/me/.local/share/pipx/.cache/0a1b/bin/python", env) == \
+        Path("/home/me/.local/share/pipx/.cache")
+    # uv's cache put elsewhere on the command line (uvx --cache-dir DIR, uvx --no-cache): by its layout.
+    assert service.cache_folder("/data/uv/archive-v0/AbC/bin/python", env) == Path("/data/uv")
+    assert service.cache_folder("/tmp/.tmpAbC/environments-v2/x/bin/python", env) == Path("/tmp/.tmpAbC")
+    for stays in ("/home/me/.local/share/uv/tools/rouseabout/bin/python", "/home/me/.local/bin/rouseabout",
+                  "/home/me/.local/share/rouseabout/venv/bin/python", "/home/me/.cachefiles/python",
+                  "/srv/archive-v0x/bin/python"):
+        assert service.cache_folder(stays, env) is None
+
+
+def test_cache_folder_of_a_relative_program(monkeypatch, tmp_path):
+    cache = tmp_path / ".cache" / "uv"
+    cache.mkdir(parents=True)
+    monkeypatch.chdir(cache)
+    assert service.cache_folder("bin/python", {"HOME": "/home/me"}) == tmp_path / ".cache"
+
+
+def test_install_from_a_cache_is_refused(env, outside, home):
+    out = io.StringIO()
+    run = FakeRun({})
+    uvx = [str(home / ".cache" / "uv" / "archive-v0" / "x" / "bin" / "python"), "-P", "-m", "rouseabout"]
+    assert service.install(env, out, run=run, command=uvx, cgroup_file=outside) == 1
+    assert f"runs from a cache ({home / '.cache'})" in out.getvalue() and "uv tool install rouseabout" in out.getvalue()
+    assert run.calls == [] and not service.unit_path(env).exists()
 
 
 # -- doctor ---------------------------------------------------------------------

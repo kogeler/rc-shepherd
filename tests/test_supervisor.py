@@ -397,6 +397,24 @@ def test_external_server_blocks_then_releases(make_sup, home, tmp_path):
     assert child.proc is not None and child.external_pid is None
 
 
+def test_a_server_by_hand_that_stopped_is_no_longer_reported(make_sup, home, tmp_path, monkeypatch):
+    """Also while rouseabout cannot start its own yet (discovery fails)."""
+    s = make_sup()
+    path = home / "projects" / "alpha"
+    fake_proc(tmp_path / "proc", 77, ["claude", "rc"], str(path), 1)
+    s.step()
+    s.step()
+    assert entry(s, "alpha")["status"] == "served manually"
+    for f in (tmp_path / "proc" / "77").iterdir():
+        f.unlink()
+    (tmp_path / "proc" / "77").rmdir()
+    monkeypatch.setattr(s, "sync", lambda: False)
+    s.step()
+    assert (entry(s, "alpha")["status"], entry(s, "alpha")["pid"]) == ("pending", None)
+    state = json.loads(s.cfg.paths.state_file.read_text())
+    assert "started_by_hand" not in sv.sessions_listing(state, 0.0)["sessions"][0]
+
+
 def test_a_server_by_hand_in_the_hub_folder_is_never_taken_for_the_hub(on_demand, tmp_path):
     s = on_demand(hub=True)
     fake_proc(tmp_path / "proc", FAKE_PID, ["claude", "remote-control"], str(s.cfg.paths.hub_dir), 1)
@@ -1109,6 +1127,7 @@ def test_tools_over_http(on_demand, home):
 
 def test_start_track_and_stop(on_demand, home):
     s = on_demand()
+    s.clock = lambda: s.now["t"]  # up_seconds: how long it has run, by the supervisor's clock
     clock = Clock(0.0)
 
     def sleep(seconds):
@@ -1138,6 +1157,68 @@ def test_start_track_and_stop(on_demand, home):
         tools.start({"project": "nope"})
     with pytest.raises(mcp.ToolError, match="ghost cannot be started: untrusted"):
         tools.start({"project": "ghost"})
+
+
+def test_idle_time_in_the_state(on_demand, home, monkeypatch):
+    """The state file says since when each server is idle, read every IDLE_CHECK_EVERY: `rouseabout mcp`
+    answers list_sessions from it."""
+    s = on_demand()
+    s.clock = lambda: s.now["t"]
+    idle = {"for": 5.0}
+    monkeypatch.setattr(s, "idle_for", lambda child, marks=None: idle["for"])
+
+    def idle_since():
+        return next(p for p in state_of(s)["projects"] if p["name"] == "alpha")["idle_since"]
+
+    def step(seconds):
+        s.now["t"] += seconds
+        s.step()
+        return s.now["t"]
+
+    ask(s, "open", home / "projects" / "alpha")
+    now = step(0)
+    assert idle_since() == now  # asked for now: idle since then at the earliest
+    now = step(40)
+    assert idle_since() == now - 5.0
+    idle["for"] = None  # a session starts working
+    step(10)
+    assert idle_since() == now - 5.0  # not read again yet
+    now = step(30)
+    assert idle_since() is None
+    listing = next(x for x in sv.sessions_listing(state_of(s), now)["sessions"] if x["name"] == "alpha")
+    assert (listing["working"], listing["idle_seconds"], listing["closes_in_seconds"]) == (True, None, None)
+    # The hub's list_sessions reads it now, whatever the state file last said.
+    idle["for"] = 7.0
+    assert next(x for x in s.tool_sessions()["sessions"] if x["name"] == "alpha")["idle_seconds"] == 7
+    idle["for"] = 50.0
+    now = step(sv.IDLE_CHECK_EVERY)
+    assert idle_since() == now - 50.0
+    # Asked for again: idle since then at the earliest, before the next reading.
+    s.now["t"] += 5
+    ask(s, "open", home / "projects" / "alpha")
+    now = step(0)
+    assert idle_since() == now
+    # A restarted server is read at its first state, its memory with it: one look at /proc for both.
+    idle["for"] = 1.0
+    child = alpha(s, home)
+    s.now["t"] += 5
+    ask(s, "restart", home / "projects" / "alpha")
+    now = step(0)
+    assert idle_since() == now - 1.0
+    assert child.next_memory == child.next_idle_read == now + sv.IDLE_CHECK_EVERY
+    s.stop_children(list(s.children.values()))
+    s.write_state()
+    assert all(p["idle_since"] is None for p in state_of(s)["projects"])
+
+
+def test_sessions_listing_of_an_older_state():
+    """A supervisor before 0.10.0 does not say whether its servers work."""
+    state = {"idle_stop": 3600, "projects": [
+        "junk", {"label": "web", "path": "/p/web", "pid": 3, "status": "running", "since": 10.0, "opened_at": 1.0},
+        {"label": "api", "path": "/p/api", "pid": None, "status": "served manually", "since": None}]}
+    web, api = sv.sessions_listing(state, 100.0)["sessions"]
+    assert (web["working"], web["idle_seconds"], web["closes_in_seconds"], web["up_seconds"]) == (None, None, None, 90)
+    assert "started_by_hand" not in api  # no server any more
 
 
 def test_start_reports_failures_and_slow_servers(on_demand, home):
