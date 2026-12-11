@@ -51,9 +51,11 @@ class Tool:
         if unknown or missing:
             raise ToolError(f"unknown arguments: {sorted(unknown)}" if unknown else f"missing arguments: {missing}")
         for key, value in arguments.items():
-            kind = self.schema["properties"][key]["type"]
-            if not isinstance(value, {"string": str, "boolean": bool}[kind]):
-                raise ToolError(f"{key} must be a {kind}")
+            spec = self.schema["properties"][key]
+            if not isinstance(value, {"string": str, "boolean": bool}[spec["type"]]):
+                raise ToolError(f"{key} must be a {spec['type']}")
+            if "enum" in spec and value not in spec["enum"]:
+                raise ToolError(f"{key} must be one of: {', '.join(spec['enum'])}")
         return arguments
 
 

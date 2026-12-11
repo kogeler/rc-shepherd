@@ -716,7 +716,8 @@ def test_start_refresh_and_close(on_demand, home, tmp_path):
     s.step()
     child = s.children[a]
     assert child.proc is not None and s.opened == {a: s.base} and open_json(s) == {str(a): s.base}
-    assert "started on request" in s.rec.messages("alpha")
+    assert "started on request (permission mode: from Claude Code's settings)" in s.rec.messages("alpha")
+    assert "--permission-mode" not in child.proc.args  # the CLI's open: [defaults]
     item = entry(s, "alpha")
     assert (item["opened_at"], item["label"], item["hub"]) == (s.base, "alpha", False)
     assert entry(s, "hub")["hub"] is True and state_of(s)["rejected"] == []
@@ -1140,6 +1141,7 @@ def test_start_track_and_stop(on_demand, home):
     s.step()
     assert tools.start({"project": "alpha"}) == {
         "project": "alpha", "environment": "alpha", "already_open": False, "status": "running",
+        "permission_mode": "bypassPermissions",
         "next": "pick this environment in the Claude app and start a session there"}
     assert tools.start({"project": str(home / "projects" / "alpha")})["already_open"] is True
     sessions = s.tool_sessions()["sessions"]
@@ -1158,6 +1160,102 @@ def test_start_track_and_stop(on_demand, home):
         tools.start({"project": "nope"})
     with pytest.raises(mcp.ToolError, match="ghost cannot be started: untrusted"):
         tools.start({"project": "ghost"})
+
+
+def test_permission_modes(on_demand, home, tmp_path):
+    """A project started by an MCP tool gets [hub].permission_mode (full access by default) unless one
+    is asked for; asking for another one restarts its server, unless its sessions work."""
+    s = on_demand()
+    a, b = home / "projects" / "alpha", home / "projects" / "beta"
+    s.step()
+    assert s.tool_mode(a) is None  # not started
+    s.tool_open("alpha")
+    s.step()
+    child = s.children[a]
+    first = child.proc
+    assert first.args[first.args.index("--permission-mode") + 1] == "bypassPermissions"
+    assert open_json(s) == {str(a): {"at": s.base, "mode": "bypassPermissions"}}
+    assert s.tool_mode(a) == "bypassPermissions" and entry(s, "alpha")["options"]["permission_mode"] == (
+        "bypassPermissions")
+    s.tool_open("alpha")  # no mode asked for: a started project keeps its own
+    ask(s, "open", a)  # nor does the CLI's open change it
+    s.step()
+    assert child.proc is first and s.modes == {a: "bypassPermissions"}
+    s.tool_open("alpha", "bypassPermissions")  # the same: nothing to restart
+    assert child.proc is first
+    s.tool_open("alpha", "plan")  # idle: restarted in it
+    assert first.poll() is not None and child.restarts == 1
+    assert "restarting: permission mode plan asked for" in s.rec.messages("alpha")
+    s.step()
+    second = child.proc
+    assert second.args[second.args.index("--permission-mode") + 1] == "plan" and s.tool_mode(a) == "plan"
+    assert open_json(s)[str(a)]["mode"] == "plan"
+    # Its sessions work: refused, nothing changes.
+    proc = tmp_path / "proc"
+    session_of(s, child, proc, S1)
+    command_of(s, child, proc, C1, S1)
+    with pytest.raises(mcp.ToolError, match=r"alpha: its sessions are working in another permission mode "
+                                            r"\(plan\): stop it with force"):
+        s.tool_open("alpha", "acceptEdits")
+    assert child.proc is second and s.modes == {a: "plan"}
+    for pid in (S1, C1):
+        shutil.rmtree(proc / str(pid))
+    # "" (a request only): back to [defaults], here no mode at all.
+    ask(s, "open", a, permission_mode="")
+    s.step()
+    s.step()
+    assert "--permission-mode" not in child.proc.args and s.modes == {} and open_json(s) == {str(a): s.base}
+    assert s.tool_mode(a) == "from Claude Code's settings"
+    # Malformed requests are refused.
+    ask(s, "open", a, permission_mode="yolo")
+    ask(s, "open", a, permission_mode=["plan"])
+    ask(s, "open", a, tool="yes")
+    s.step()
+    assert [r["reason"] for r in state_of(s)["rejected"]] == ["malformed request: permission_mode or tool"] * 3
+    # A request from `rouseabout mcp` (tool) for a new project, and one with a mode.
+    ask(s, "open", b, tool=True)
+    s.step()
+    assert s.modes == {b: "bypassPermissions"}
+    s.close(s.children[b], "closed")
+    assert s.modes == {}
+    ask(s, "open", b, permission_mode="auto")
+    s.step()
+    assert s.modes == {b: "auto"}
+    # A Remote Control started by hand: its mode is unknown and cannot be set.
+    s.children[b].external_pid = 4242
+    s.stop_children([s.children[b]])
+    assert s.tool_mode(b) is None
+    with pytest.raises(mcp.ToolError, match="started by hand \\(pid 4242\\): its permission mode cannot be set"):
+        s.tool_open("beta", "plan")
+    s.tool_open("beta")  # without a mode: refreshed
+    s.shutdown()
+
+
+def test_permission_modes_follow_the_configuration_and_survive_a_restart(on_demand, home, projects):
+    a, b = home / "projects" / "alpha", home / "projects" / "beta"
+    s = on_demand('[hub]\npermission_mode = ""\n[defaults]\npermission_mode = "acceptEdits"\n')
+    s.step()
+    s.tool_open("alpha")  # "": [defaults]
+    s.tool_open("beta", "dontAsk")
+    s.step()
+    assert s.modes == {b: "dontAsk"} and s.tool_mode(a) == "acceptEdits"
+    s.shutdown()
+    again = on_demand()
+    assert again.modes == {b: "dontAsk"} and again.children[b].options.permission_mode == "dontAsk"
+    again.step()
+    proc = again.children[b].proc
+    assert proc.args[proc.args.index("--permission-mode") + 1] == "dontAsk"
+    # No longer eligible: forgotten with its mode.
+    projects.data[str(b)] = {"hasTrustDialogAccepted": False}
+    projects.write()
+    again.sync()
+    assert again.modes == {} and str(b) not in open_json(again)
+    again.shutdown()
+    # Modes are read only for opened projects, and only known ones.
+    (again.cfg.paths.state_file.parent / "open.json").write_text(json.dumps({
+        str(a): {"at": 1.0, "mode": "yolo"}, str(b): {"at": True, "mode": "plan"}, "/x": {"mode": "plan"}}))
+    third = on_demand()
+    assert third.opened == {a: 1.0} and third.modes == {}
 
 
 def test_idle_time_in_the_state(on_demand, home, monkeypatch):

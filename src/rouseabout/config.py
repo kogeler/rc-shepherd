@@ -72,6 +72,9 @@ class ServerOptions:
 class HubOptions:
     port: int = 0  # MCP port on 127.0.0.1 (0 = any free port)
     name: str = "hub"  # the master's environment name in the Claude apps
+    # Mode of a project started through the MCP tools (the hub, `rouseabout mcp`) without one asked
+    # for ("" = [defaults].permission_mode).
+    permission_mode: str = "bypassPermissions"
 
 
 @dataclass
@@ -167,7 +170,8 @@ class Config:
             },
             "defaults": self.defaults.as_dict(),
             "supervisor": {f.name: getattr(s, f.name) for f in fields(s)},
-            "hub": {"port": self.hub.port, "name": self.hub.name, "folder": str(self.paths.hub_dir),
+            "hub": {"port": self.hub.port, "name": self.hub.name, "permission_mode": self.hub.permission_mode,
+                    "folder": str(self.paths.hub_dir),
                     "claude_config_dir": str(self.paths.hub_config_dir)},
         }
 
@@ -380,6 +384,10 @@ def _hub_name(v):
     return v
 
 
+def _mode(v):
+    return v if v == "" else _choice(PERMISSION_MODES)(v)
+
+
 def _marker(v):
     _str(v)
     if "/" in v or v in (".", ".."):
@@ -390,7 +398,7 @@ def _marker(v):
 def _server_options(table: _Table, home: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     specs = {
-        "permission_mode": lambda v: v if v == "" else _choice(PERMISSION_MODES)(v),
+        "permission_mode": _mode,
         "spawn": _choice(SPAWN_MODES),
         "capacity": _int(1),
         "settings": _settings(home),
@@ -495,7 +503,8 @@ def parse_config(data: dict[str, Any], paths: Paths) -> Config:
         raise ConfigError("supervisor.restart_backoff: max must be >= base")
 
     h = _Table(root.get("hub", lambda v: v, {}), "hub")
-    hub = HubOptions(port=h.get("port", _port, 0), name=h.get("name", _hub_name, "hub"))
+    hub = HubOptions(port=h.get("port", _port, 0), name=h.get("name", _hub_name, "hub"),
+                     permission_mode=h.get("permission_mode", _mode, "bypassPermissions"))
     h.done()
     root.done()
     return Config(paths, discovery, defaults, supervisor, hub)

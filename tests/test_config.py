@@ -147,6 +147,7 @@ create_session = false
 [hub]
 port = 4567
 name = "{host}-hub"
+permission_mode = "plan"
 
 [supervisor]
 restart_backoff = { base = "1s", max = "1m", healthy_after = "5m" }
@@ -162,7 +163,9 @@ log_format = "json"
     d = cfg.discovery
     assert d.roots == [home / "projects", Path("/srv/code")] and d.depth == 2
     assert (d.min_depth, d.project_marker) == (1, ".git")
-    assert (cfg.hub.port, cfg.hub.name) == (4567, "{host}-hub")
+    assert (cfg.hub.port, cfg.hub.name, cfg.hub.permission_mode) == (4567, "{host}-hub", "plan")
+    assert load("").hub.permission_mode == "bypassPermissions"  # full access, without allow_bypass
+    assert load('[hub]\npermission_mode = ""\n').hub.permission_mode == ""
     assert cfg.supervisor.idle_stop == 7200
     assert load('[supervisor]\nidle_stop = ""\n').supervisor.idle_stop is None
     assert (d.allow, d.deny, d.interval, d.max_servers) == (["a*"], ["*-old"], 120.0, 4)
@@ -173,7 +176,8 @@ log_format = "json"
     assert (s.min_free_memory, s.on_failure_after, s.log_format, s.idle_after) == (2**30, 2, "json", 600)
     dumped = dumps_json(cfg)
     assert '"permission_mode": "acceptEdits"' in dumped and '"A": "<hidden>"' in dumped and '"1"' not in dumped
-    assert json.loads(dumped)["hub"] == {"port": 4567, "name": "{host}-hub", "folder": str(cfg.paths.hub_dir),
+    assert json.loads(dumped)["hub"] == {"port": 4567, "name": "{host}-hub", "permission_mode": "plan",
+                                         "folder": str(cfg.paths.hub_dir),
                                          "claude_config_dir": str(cfg.paths.hub_config_dir)}
 
 
@@ -190,6 +194,8 @@ log_format = "json"
     ("[hub]\nport = 70000", "hub.port: must be a port number"),
     ("[hub]\nport = -1", "hub.port: must be an integer >= 0"),
     ("[hub]\nfoo = 1", "hub: unknown key(s): foo"),
+    ("[hub]\npermission_mode = \"yolo\"", "hub.permission_mode"),
+    ("[hub]\npermission_mode = 1", "hub.permission_mode"),
     ("[discovery]\nmin_depth = -1", "discovery.min_depth: must be an integer >= 0"),
     ("[discovery]\ndepth = 1\nmin_depth = 2", "min_depth must not exceed discovery.depth"),
     ("[discovery]\nproject_marker = \"a/b\"", "project_marker: must be a single file or folder name"),

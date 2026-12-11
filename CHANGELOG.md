@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0
+
+Projects started from the hub run with full access by default: a session driven from the phone no longer asks before every command.
+
+- `[hub].permission_mode` (default `"bypassPermissions"`): the permission mode of a project started through the MCP tools (the hub's, or `rouseabout mcp`) when none is asked for; `""` uses `[defaults].permission_mode`. `rouseabout open` keeps `[defaults]`.
+- `start_session` takes an optional `permission_mode`: `bypassPermissions`, `acceptEdits`, `auto`, `default`, `plan` or `dontAsk`, each described to the model; the hub is told to pass one only when the person asks. A project already started keeps its mode unless another is asked for: its server then restarts in it once its sessions are idle (refused while they work, and for a server started by hand).
+- `start_session` and `list_sessions` say which permission mode a project's sessions run in; `doctor` shows the mode the hub gives.
+- The mode survives a service restart with the project (`open.json` keeps it; the older format still loads).
+- The MCP server checks the allowed values of a tool's arguments.
+
 ## 0.11.0
 
 - `list_projects` names, besides the projects, only the folders that are not trusted yet: folders that are gone, left out by the configuration or the home folder no longer reach the hub (`rouseabout list` shows them).

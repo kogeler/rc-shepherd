@@ -365,6 +365,8 @@ on_failure = "notify {{name}}"
     assert results["service not active (unknown): rouseabout service install"] == "warning"
     assert any(m.startswith("lingering is off") for m in results)
     assert results["defaults: bypassPermissions is enabled (allow_bypass = true)"] == "warning"
+    assert results["hub: projects it starts run in bypassPermissions permission mode, unless the person asks "
+                   "for another ([hub].permission_mode)"] == "ok"
     assert results[f"defaults: settings file {inside} applies to every session (hooks, permissions)"] == "warning"
     assert results[f"defaults: settings file is inside {app}, sessions can edit it"] == "warning"
     assert results["defaults: extra_args passed to claude: --verbose '--name with space'"] == "warning"

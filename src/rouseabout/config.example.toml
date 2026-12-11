@@ -42,7 +42,8 @@ max_servers = 0
 # but for capacity and create_session).
 # "" keeps this machine's Claude Code settings. Otherwise one of: default,
 # acceptEdits, auto, dontAsk, plan, bypassPermissions (the last one also
-# needs allow_bypass = true).
+# needs allow_bypass = true). Projects started from the hub (or through
+# `rouseabout mcp`) use [hub].permission_mode instead.
 permission_mode = ""
 # "same-dir": new sessions share the project folder.
 # "worktree": each new session gets its own git worktree.
@@ -84,6 +85,13 @@ env = {}
 port = 0
 # Its environment name in the Claude apps. Fields: {name}, {parent}, {host}.
 name = "hub"
+# Permission mode of a project started through the MCP tools (from the hub,
+# or `rouseabout mcp`) when the person does not ask for one: full access by
+# default, so that a session on the phone does not ask before every command.
+# The person can still ask the hub for another one: acceptEdits, auto,
+# default, plan, dontAsk (a running server restarts in it, once idle).
+# "" = [defaults].permission_mode. `rouseabout open` keeps [defaults].
+permission_mode = "bypassPermissions"
 
 [supervisor]
 restart_backoff = { base = "5s", max = "5m", healthy_after = "10m" }

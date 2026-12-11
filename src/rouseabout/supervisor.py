@@ -21,12 +21,13 @@ import threading
 import time
 import weakref
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from rouseabout import activation, hub, locate, mcp, procscan
 from rouseabout.config import (
     CONFIG_DIR_VAR,
+    PERMISSION_MODES,
     Config,
     ConfigError,
     ServerOptions,
@@ -120,6 +121,11 @@ class Logger:
             line = f"{marker}{prefix}{message}"
         with self.lock:
             print(line, file=self.stream, flush=True)
+
+
+def mode_name(mode: str) -> str:
+    """A permission mode as the logs and the tools show it ("": none passed, Claude Code's settings decide)."""
+    return mode or "from Claude Code's settings"
 
 
 def server_name(path: Path, opts: ServerOptions) -> str:
@@ -248,6 +254,8 @@ class Supervisor:
         self.claude_error = ""
         self.rejected: list[dict] = []
         self.opened = activation.load_open(self.open_file)
+        # The permission mode each opened project was given, when not the one of [defaults]
+        self.modes = {k: v for k, v in activation.load_modes(self.open_file).items() if k in self.opened}
         self.handled: list[str] = []  # ids of the latest requests handled, for the CLI
         self.calls: queue.SimpleQueue = queue.SimpleQueue()
         # The loop sleeps on this pipe: MCP calls write to it, and so does the C-level signal
@@ -277,7 +285,12 @@ class Supervisor:
         return str(self.cfg.paths.state_file.parent)
 
     def save_opened(self) -> None:
-        activation.save_open(self.open_file, self.opened)
+        activation.save_open(self.open_file, self.opened, self.modes)
+
+    def options_for(self, path: Path, options: ServerOptions) -> ServerOptions:
+        """A project's options: discovery's, with the permission mode it was started with, if any."""
+        mode = self.modes.get(path)
+        return options if mode is None else replace(options, permission_mode=mode)
 
     def plain_env(self) -> dict[str, str]:
         """The environment of whatever the supervisor starts: its own, less HUB_ENV and the Claude
@@ -677,6 +690,7 @@ class Supervisor:
             reason = states[path].reason if path in states else "no longer found under the roots"
             self.log(f"no longer eligible ({reason}): closed", path.name)
             del self.opened[path]
+            self.modes.pop(path, None)
         if gone:
             self.save_opened()
         self.stop_children([self.children.pop(path) for path in list(self.children)
@@ -685,8 +699,8 @@ class Supervisor:
             candidate = states[path]
             child = self.children.get(path)
             if child is None:
-                child = self.children[path] = Child(path, candidate.options)
-            self._update_options(child, candidate.options, apply)
+                child = self.children[path] = Child(path, self.options_for(path, candidate.options))
+            self._update_options(child, self.options_for(path, candidate.options), apply)
             child.label = candidate.label
         self._keep_to_limit()
         return True
@@ -742,6 +756,7 @@ class Supervisor:
         self.stop_children([child])
         del self.children[child.path]
         del self.opened[child.path]  # only opened projects are ever closed
+        self.modes.pop(child.path, None)
         self.save_opened()
         self.log(why, child.name)
 
@@ -751,9 +766,12 @@ class Supervisor:
             return None if child.external_pid is not None else float("inf")
         return self.idle_for(child, marks)
 
-    def open_path(self, path: Path, candidates: list | None = None) -> str | None:
+    def open_path(self, path: Path, candidates: list | None = None, mode: str | None = None,
+                  tool: bool = False) -> str | None:
         """Start an eligible project (or refresh it); the reason it was refused, or None.
-        `candidates`: a discovery made just now, else it is run here."""
+        `candidates`: a discovery made just now, else it is run here. `mode`: the permission mode
+        asked for ("" = the one of [defaults]); None keeps the one of a started project, and gives a
+        new one [hub].permission_mode when started by an MCP tool (`tool`), else [defaults]'."""
         if candidates is None:
             try:  # never trust the request alone
                 candidates = discover(self.cfg, opened=set(self.opened))
@@ -762,26 +780,60 @@ class Supervisor:
         candidate = next((c for c in candidates if c.path == path), None)
         if candidate is None or not candidate.eligible:
             return candidate.reason if candidate else "not a project found under the roots"
-        if path not in self.children:
+        child = self.children.get(path)
+        if mode is None and child is None and tool:
+            mode = self.cfg.hub.permission_mode
+        if child is not None and mode is not None:
+            reason = self._change_mode(child, mode, candidate.options)
+            if reason:
+                return reason
+        if child is None:
             limit = self.cfg.discovery.max_servers
             excess = self._servers() + 1 - limit if limit else 0
             room = self._idlest(excess)
             if len(room) < excess:
                 return f"max_servers ({limit}) reached and no started project is idle"
-            for _idle, child in room:
-                self.close(child, f"closed to make room for {path.name}")
+            for _idle, other in room:
+                self.close(other, f"closed to make room for {path.name}")
         self.opened[path] = self.wall()
-        self.save_opened()
-        child = self.children.get(path)
         if child is None:
-            child = self.children[path] = Child(path, candidate.options, label=candidate.label)
+            self._set_mode(path, mode)
+        self.save_opened()
+        if child is None:
+            child = self.children[path] = Child(path, self.options_for(path, candidate.options), label=candidate.label)
             child.next_start = self.clock()
-            self.log("started on request", path.name)
+            self.log(f"started on request (permission mode: {mode_name(child.options.permission_mode)})", path.name)
         else:
             if child.proc is None and child.external_pid is None:
                 child.next_start = self.clock()  # asked for again: do not wait for the backoff
             self.log("start request refreshed its idle time", path.name)
         return None
+
+    def _change_mode(self, child: Child, mode: str, options: ServerOptions) -> str | None:
+        """Give a started project the permission mode asked for ("" = the one of [defaults]): its
+        server restarts in it, unless its sessions work. The reason it was refused, or None."""
+        wanted = mode or options.permission_mode
+        current = (child.running_options or child.options).permission_mode
+        if child.proc is None and child.external_pid is not None:
+            return (f"served by a Remote Control started by hand (pid {child.external_pid}): its permission "
+                    "mode cannot be set from here")
+        if wanted != current and child.proc is not None and self.idle_for(child) is None:
+            return (f"its sessions are working in another permission mode ({mode_name(current)}): stop it "
+                    "with force (interrupting them), then start it again")
+        self._set_mode(child.path, mode)
+        child.options = self.options_for(child.path, options)
+        if wanted != current and child.proc is not None:
+            self.log(f"restarting: permission mode {mode_name(wanted)} asked for", child.name)
+            self.stop_children([child])
+            child.restarts += 1
+            child.failures = 0
+        return None
+
+    def _set_mode(self, path: Path, mode: str | None) -> None:
+        if mode:
+            self.modes[path] = mode
+        else:  # [defaults]
+            self.modes.pop(path, None)
 
     def close_path(self, path: Path, force: bool) -> str | None:
         """Close a started project (a server started by hand is left running); the reason it was
@@ -797,7 +849,11 @@ class Supervisor:
         return None
 
     def open_project(self, data: dict) -> None:
-        reason = self.open_path(Path(str(data.get("path"))))
+        mode, tool = data.get("permission_mode"), data.get("tool", False)
+        if (mode is not None and mode not in ("", *PERMISSION_MODES)) or not isinstance(tool, bool):
+            self.reject(data, "malformed request: permission_mode or tool")
+            return
+        reason = self.open_path(Path(str(data.get("path"))), mode=mode, tool=tool)
         if reason:
             self.reject(data, reason)
 
@@ -853,7 +909,7 @@ class Supervisor:
                    if c.proc is not None or c.external_pid is not None}
         return projects_listing(self._candidates(), serving)
 
-    def tool_open(self, project: str) -> dict:
+    def tool_open(self, project: str, mode: str | None = None) -> dict:
         candidates = self._candidates()
         try:
             candidate = activation.resolve(project, candidates, self.cfg.paths.home, self.cfg.paths.home)
@@ -861,12 +917,19 @@ class Supervisor:
             raise mcp.ToolError(str(exc)) from None
         already = candidate.state == "open" and candidate.path in self.children
         asked = self.wall()
-        reason = self.open_path(candidate.path, candidates)
+        reason = self.open_path(candidate.path, candidates, mode, tool=True)
         if reason:
             raise mcp.ToolError(f"{candidate.label}: {reason}")
         child = self.children[candidate.path]
         return {"project": candidate.label, "path": candidate.path, "asked": asked, "already_open": already,
                 "environment": child.environment}
+
+    def tool_mode(self, path: Path) -> str | None:
+        """The permission mode of a started project's server; None when started by hand (unknown)."""
+        child = self.children.get(path)
+        if child is None or (child.proc is None and child.external_pid is not None):
+            return None
+        return mode_name((child.running_options or child.options).permission_mode)
 
     def tool_ready(self, path: Path, asked: float) -> str:
         """"ready", "starting", or what went wrong with the server of an opened project."""
@@ -1200,6 +1263,16 @@ def projects_listing(candidates: list, serving: dict[Path, bool]) -> dict:
     return {"projects": projects, "cannot_start": blocked}
 
 
+def state_mode(project: dict) -> str | None:
+    """The permission mode of a project of a state (Supervisor.snapshot, or the state file); None
+    when a Remote Control started by hand serves it, or when the state does not say."""
+    options = project.get("options")
+    if project.get("status") == "served manually" or not isinstance(options, dict):
+        return None
+    mode = options.get("permission_mode")
+    return mode_name(mode) if isinstance(mode, str) else None
+
+
 def sessions_listing(state: dict, now: float) -> dict:
     """What list_sessions returns, from a state (Supervisor.snapshot, or the state file) at wall time `now`."""
     idle_stop = state.get("idle_stop")
@@ -1224,6 +1297,8 @@ def sessions_listing(state: dict, now: float) -> dict:
                  "outdated": bool(p.get("outdated"))}
         if by_hand:
             entry["started_by_hand"] = True
+        if not p.get("hub"):
+            entry["permission_mode"] = state_mode(p)
         if p.get("opened_at") is not None and not p.get("hub") and idle_stop is not None:
             entry["closes_in_seconds"] = None if idle is None else max(round(idle_stop - idle), 0)
         sessions.append(entry)

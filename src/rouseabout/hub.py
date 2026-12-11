@@ -58,6 +58,16 @@ PROBE_TIMEOUT = 30.0
 READY_AFTER = 3.0  # seconds a started server must stay up before start_session reports it
 START_WAIT = 30.0
 POLL = 0.5
+# The permission modes start_session offers (all of `claude remote-control --permission-mode`), as the
+# model reads them. Without one, a project gets [hub].permission_mode (bypassPermissions by default).
+MODES = {
+    "bypassPermissions": "full access: every tool runs without asking (the usual choice)",
+    "acceptEdits": "file edits run without asking; commands and other tools ask the user first",
+    "auto": "a classifier lets safe actions run and asks the user about risky ones",
+    "default": "every tool asks the user the first time it is used",
+    "plan": "read-only: Claude explores and proposes a plan, edits and commands wait for approval",
+    "dontAsk": "only what the project's settings allow runs; everything else is refused without asking",
+}
 
 CLAUDE_MD = """\
 # Hub
@@ -72,7 +82,10 @@ return.
   running (`open`), and the ones that are not trusted yet.
 - `start_session` with a project name from that list (`api`, or `work/api` when two
   projects share a name): starts its server. Then tell the user to pick the returned
-  environment name in the Claude app and to start a session there.
+  environment name in the Claude app and to start a session there. Leave out
+  `permission_mode` unless the user asks for one (read-only, plan, ask before edits or
+  commands...): the server then runs with the mode rouseabout is configured with, full
+  access by default. Asking for another mode restarts the server of an idle project.
 - `list_sessions`: the running servers, their memory, how long they have been idle and
   when a started one closes by itself.
 - `stop_session`: stops the server of one started project, when the user asks for it.
@@ -448,11 +461,17 @@ def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_sessi
     """The four tools (TOOL_NAMES): the hub's MCP server runs them in the supervisor (HubTools),
     `rouseabout mcp` through the supervisor's state file and requests (client.LocalTools)."""
     project = {"project": {"type": "string", "description": "a name from list_projects (api, work/api)"}}
+    mode = {"permission_mode": {
+        "type": "string", "enum": list(MODES),
+        "description": "only when the user asks for one; without it, the configured mode (full access by "
+                       "default) or, for a running server, its current one. "
+                       + "; ".join(f"{name}: {what}" for name, what in MODES.items())}}
     return [
         Tool("list_projects", "List the projects that can be started, the running ones, and the ones that "
              "are not trusted yet (with what the user has to do).", {}, (), list_projects),
         Tool("start_session", "Start the Remote Control server of a project and wait until it is up. The "
-             "user then picks the returned environment in the Claude app.", project, ("project",), start_session),
+             "user then picks the returned environment in the Claude app. Its sessions run in the "
+             "permission mode it returns.", {**project, **mode}, ("project",), start_session),
         Tool("list_sessions", "List the running Remote Control servers: state, memory, idle time.", {}, (),
              list_sessions),
         Tool("stop_session", "Stop the server of one started project, when the user asks for it (it closes by "
@@ -462,10 +481,10 @@ def tools(list_projects: Run, start_session: Run, list_sessions: Run, stop_sessi
     ]
 
 
-def started(project: str, environment: str | None, already_open: bool) -> dict[str, Any]:
-    """What start_session returns once the server is up."""
+def started(project: str, environment: str | None, already_open: bool, mode: str | None) -> dict[str, Any]:
+    """What start_session returns once the server is up (`mode`: None for a server started by hand)."""
     return {"project": project, "environment": environment, "already_open": already_open, "status": "running",
-            "next": "pick this environment in the Claude app and start a session there"}
+            "permission_mode": mode, "next": "pick this environment in the Claude app and start a session there"}
 
 
 def still_starting(project: str, environment: str | None) -> dict[str, Any]:
@@ -486,12 +505,13 @@ class HubTools:
                      lambda a: sup.submit(lambda: sup.tool_stop(a["project"], a.get("force", False))))
 
     def start(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        opened = self.sup.submit(lambda: self.sup.tool_open(arguments["project"]))
+        opened = self.sup.submit(lambda: self.sup.tool_open(arguments["project"], arguments.get("permission_mode")))
         deadline = self.clock() + START_WAIT
         while True:
             status = self.sup.submit(lambda: self.sup.tool_ready(opened["path"], opened["asked"]))
             if status == "ready":
-                return started(opened["project"], opened["environment"], opened["already_open"])
+                return started(opened["project"], opened["environment"], opened["already_open"],
+                               self.sup.submit(lambda: self.sup.tool_mode(opened["path"])))
             if status != "starting":
                 raise ToolError(f"{opened['project']}: {status}")
             if self.clock() >= deadline:

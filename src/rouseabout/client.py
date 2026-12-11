@@ -22,7 +22,14 @@ from typing import Any
 from rouseabout import activation, hub, mcp
 from rouseabout.config import Config, ConfigError, UnsafeStateDir, private_dir
 from rouseabout.discovery import DiscoveryError, discover
-from rouseabout.supervisor import SETTINGS_CHANGED, projects_listing, request, sessions_listing, supervisor_pid
+from rouseabout.supervisor import (
+    SETTINGS_CHANGED,
+    projects_listing,
+    request,
+    sessions_listing,
+    state_mode,
+    supervisor_pid,
+)
 
 NOT_RUNNING = "supervisor not running (see `rouseabout service status`)"
 READY_AFTER = 3.0  # seconds an opened server must stay up before it is reported up
@@ -35,7 +42,10 @@ rouseabout runs the Claude Code Remote Control servers of the projects on this m
   running (`open`), and the ones that are not trusted yet.
 - `start_session` with a project name from that list (`api`, or `work/api` when two
   projects share a name): starts its server. The user then picks the returned
-  environment in the Claude app and starts a session there.
+  environment in the Claude app and starts a session there. Leave out
+  `permission_mode` unless the user asks for one: the server then runs with the mode
+  rouseabout is configured with, full access by default. Asking for another mode
+  restarts the server of an idle project.
 - `list_sessions`: the running servers, their memory, how long they have been idle and
   when a started one closes by itself.
 - `stop_session`: stops the server of one started project, when the user asks for it
@@ -143,10 +153,11 @@ class Opened:
 
 def open_project(cfg: Config, arg: str, timeout: float | None, cwd: Path | None = None,
                  settings_fix: str | None = None, clock=time.monotonic, sleep=time.sleep,
-                 wall=time.time) -> Opened:
+                 wall=time.time, mode: str | None = None, tool: bool = False) -> Opened:
     """Ask the supervisor to start the project `arg` names, and wait up to `timeout` (unless None)
     until its server is up. CliError when it was refused or failed. `settings_fix`: what to do
-    about a server whose settings file changed (default: `rouseabout restart`)."""
+    about a server whose settings file changed (default: `rouseabout restart`). `mode`, `tool`:
+    the permission mode asked for, and whether an MCP tool asks (see Supervisor.open_path)."""
     state = read_state(cfg)
     try:
         candidate = activation.resolve(arg, candidates_of(cfg), cfg.paths.home, cwd)
@@ -154,7 +165,12 @@ def open_project(cfg: Config, arg: str, timeout: float | None, cwd: Path | None 
         raise CliError(str(exc)) from None
     opened = Opened(candidate.label, str(candidate.path), candidate.state == "open")
     asked = wall()
-    request_id = request(cfg.paths.state_file, {"action": "open", "path": opened.path})
+    payload: dict[str, Any] = {"action": "open", "path": opened.path}
+    if mode is not None:
+        payload["permission_mode"] = mode
+    if tool:
+        payload["tool"] = True
+    request_id = request(cfg.paths.state_file, payload)
     poke(state)
     if timeout is None:
         return opened
@@ -245,11 +261,12 @@ class LocalTools:
         # Names mean the same from any folder; a path is taken as from the home folder, as the hub does.
         opened = open_project(cfg, arguments["project"], hub.START_WAIT, cwd=cfg.paths.home,
                               settings_fix="stop it with force, then start it again", clock=self.clock,
-                              sleep=self.sleep, wall=self.wall)
+                              sleep=self.sleep, wall=self.wall, mode=arguments.get("permission_mode"), tool=True)
         if opened.project is None:
             project = next((p for p in state_projects(read_state(cfg)) if p["path"] == opened.path), {})
             return hub.still_starting(opened.label, project.get("environment"))
-        return hub.started(opened.label, opened.project.get("environment"), opened.already)
+        return hub.started(opened.label, opened.project.get("environment"), opened.already,
+                           state_mode(opened.project))
 
     def sessions(self, cfg: Config, arguments: dict[str, Any]) -> dict:
         return sessions_listing(read_state(cfg), self.wall())
