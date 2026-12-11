@@ -67,10 +67,8 @@ git diff requirements/   # review every new package and version before committin
 The wheel and the sdist that go to PyPI, built with the pinned build backend alone:
 
 ```bash
-python3 -m venv /tmp/pkg-venv
-/tmp/pkg-venv/bin/pip install --require-hashes --only-binary :all: -r requirements/build.txt
-/tmp/pkg-venv/bin/python -m hatchling build -d dist/python         # rouseabout-X.Y.Z{-py3-none-any.whl,.tar.gz}
-python3 -I scripts/smoke_package.py dist/python --build-python /tmp/pkg-venv/bin/python
+make package         # .venv-build (requirements/build.txt only), then dist/python/rouseabout-X.Y.Z{-py3-none-any.whl,.tar.gz}
+make smoke-package   # the checks below
 ```
 
 (A folder of their own: the smoke test wants the two files alone, and `dist/` also takes the standalone executable.)
@@ -105,13 +103,13 @@ Every push to `main` looks at what is published of `.version` (the GitHub releas
 - Fix the cause, then re-run the failed job, or push the fix: the next run takes up where this one stopped. Nothing is published twice.
 - Before the GitHub release goes public, nothing is public (a draft left behind is replaced).
 - PyPI gets the files of the GitHub release, checked against its `SHA256SUMS.txt`, also when the release was made by an earlier run.
-- MCP Registry: right after PyPI, the registry may not see the new version yet; the job tries for about five minutes. A fix to the entry itself (`scripts/release_meta.py`) is published for the same version by the push that carries it. By hand: `python3 -I scripts/release_meta.py server-json --output server.json`, then `mcp-publisher login github` and `mcp-publisher publish server.json` (the version of the tool is pinned in the workflows).
+- MCP Registry: right after PyPI, the registry may not see the new version yet; the job tries for about five minutes. A fix to the entry itself (`scripts/release_meta.py`) is published for the same version by the push that carries it. By hand: `python3 -I scripts/release_meta.py server-json --output server.json`, then, with the pinned tool (`python3 -I scripts/ci_tools.py fetch mcp-publisher` prints its path), `mcp-publisher login github` and `mcp-publisher publish server.json`.
 
 Afterwards check the release (`gh release download vX.Y.Z` and `sha256sum -c SHA256SUMS.txt`), the PyPI files and their attestations, `uv tool install rouseabout==X.Y.Z` in a clean environment, and the registry: `https://registry.modelcontextprotocol.io/v0/servers/io.github.kogeler%2Frouseabout/versions/X.Y.Z`.
 
 ## CI
 
-Branch protection needs one required check: `CI result`. It fails unless every CI job succeeded, so renamed or added jobs need no settings change. Actions are pinned to commit SHAs, downloaded tools (gitleaks, actionlint, mcp-publisher) to a SHA-256 in the workflow, Python packages to hashes; checkouts keep no credentials, and only the jobs that publish releases get a write token (PyPI and the MCP Registry: an OIDC token, nothing stored). The `Tests` jobs run the tests of the Python code on Python 3.11 to 3.14; the `System` jobs run the podman harness on Ubuntu 26.04 and Debian 13, amd64 and arm64, with the executables of the `Standalone` jobs (a pull request's candidate is published only once they pass). The `Python package` job builds the wheel and the sdist that the release publishes, smoke-tests them and validates the MCP Registry entry.
+Branch protection needs one required check: `CI result`. It fails unless every CI job succeeded, so renamed or added jobs need no settings change. Actions are pinned to commit SHAs, downloaded tools (gitleaks, actionlint, mcp-publisher) to a version and a SHA-256 in one table (`scripts/ci_tools.py`, which also runs the MCP Registry steps), Python packages to hashes; checkouts keep no credentials, and only the jobs that publish releases get a write token (PyPI and the MCP Registry: an OIDC token, nothing stored). The workflows hold what is GitHub's own (artifacts, releases, tokens); the steps themselves are `make` targets and scripts that run the same way here (`make lint test`, `make actionlint`, `make standalone-native`, `make smoke-package`). The `Tests` jobs run the tests of the Python code on Python 3.11 to 3.14; the `System` jobs run the podman harness on Ubuntu 26.04 and Debian 13, amd64 and arm64, with the executables of the `Standalone` jobs (a pull request's candidate is published only once they pass). The `Python package` job builds the wheel and the sdist that the release publishes, smoke-tests them and validates the MCP Registry entry.
 
 ## Visual assets
 

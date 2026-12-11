@@ -7,8 +7,6 @@ import re
 import tomllib
 from pathlib import Path
 
-import pytest
-
 REPO = Path(__file__).resolve().parents[1]
 PYPROJECT = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
 README = (REPO / "README.md").read_text(encoding="utf-8")
@@ -74,14 +72,3 @@ def test_build_configuration():
     assert {"src", "pyproject.toml", ".version", "README.md", "LICENSE"} <= set(included)
     assert all((REPO / path).exists() for path in included)
     assert not {"tmp", ".github", "AGENTS.md", "CLAUDE.md", "TODO.md"} & set(included)
-
-
-def test_the_workflows_pin_the_same_registry_publisher():
-    """ci.yml validates the MCP Registry entry with the tool that release.yml publishes it with."""
-    workflows = REPO / ".github" / "workflows"
-    if not workflows.is_dir():
-        pytest.skip("no CI files here (the source distribution leaves them out)")
-    pins = [dict(re.findall(r"MCP_PUBLISHER_(VERSION|SHA256): (\S+)", (workflows / name).read_text()))
-            for name in ("ci.yml", "release.yml")]
-    assert pins[0] == pins[1] and set(pins[0]) == {"VERSION", "SHA256"}
-    assert re.fullmatch(r"[0-9a-f]{64}", pins[0]["SHA256"])

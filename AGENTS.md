@@ -24,7 +24,7 @@ rouseabout keeps one Claude Code Remote Control server, the **hub**, always runn
 | `src/rouseabout/config.example.toml` | The commented configuration reference (`config init`) |
 | `install.py` | The one-command installer (`curl ... \| python3 -`): a release's executable, `rouseabout login`, the service; one file, standard library |
 | `Makefile` | `make test` (here), `make test-system` (the podman harness), builds; `make help` |
-| `scripts/` | Release metadata (version checks, release notes, the MCP Registry entry), the standalone build and its smoke test, the smoke test of the PyPI package, the podman harness (`test_system.py`) |
+| `scripts/` | Release metadata (version checks, release notes, the MCP Registry entry), the standalone build and its smoke test, the smoke test of the PyPI package, the podman harness (`test_system.py`), CI's pinned tools and MCP Registry steps (`ci_tools.py`) |
 | `tests/` | pytest; `conftest.py` holds the fake `claude` and marks the `system` tests; `tests/system/`: the harness's images (tests, and the container build of the executable), the installer scenario and its fake `claude` |
 | `doc/` | User and developer documentation; `doc/assets/` the README images and their sources |
 | `.github/workflows/` | CI (`ci.yml`) and releases (`release.yml`) |

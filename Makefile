@@ -12,6 +12,8 @@ SHELL := bash
 
 PY ?= python3
 VENV := .venv
+BUILD_VENV := .venv-build
+STANDALONE_VENV := .venv-standalone
 ARCH := $(shell uname -m | sed -e 's/^x86_64$$/amd64/' -e 's/^aarch64$$/arm64/')
 STANDALONE ?= dist/rouseabout-linux-$(ARCH)
 VERSION := $(shell cat .version)
@@ -21,8 +23,8 @@ DISTROS ?= ubuntu-26.04 debian-13
 SUITES ?= pytest standalone installer
 SYSTEM := $(foreach d,$(DISTROS),--distro $(d)) --container "$(CONTAINER)" --binary $(STANDALONE)
 
-.PHONY: help venv lint test check standalone smoke-package package test-system test-system-pytest \
-	test-standalone test-installer system-images-clean clean
+.PHONY: help venv lint test check actionlint standalone standalone-native package smoke-package test-system \
+	test-system-pytest test-standalone test-installer system-images-clean clean
 
 help: ## list the targets
 	@grep -hE '^[a-zA-Z][a-zA-Z0-9_-]*:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-20s %s\n", $$1, $$2}'
@@ -38,7 +40,10 @@ $(VENV)/.installed: requirements/dev.txt
 venv: $(VENV)/.installed ## the development environment (exact versions, by hash)
 
 lint: venv ## ruff
-	$(VENV)/bin/ruff check src tests scripts install.py
+	$(VENV)/bin/ruff check $(if $(GITHUB_ACTIONS),--output-format=github) src tests scripts install.py
+
+actionlint: ## lint the workflows (actionlint, pinned: scripts/ci_tools.py)
+	"$$($(PY) -I scripts/ci_tools.py fetch actionlint)" -color
 
 test: venv ## the tests of the Python code (the ones that start processes run in test-system)
 	PYTHONSAFEPATH=1 $(VENV)/bin/pytest -q -p no:cacheprovider
@@ -50,11 +55,29 @@ check: lint test test-system ## everything CI checks but the release metadata
 standalone: ## build the standalone executable of this machine's architecture, in a container
 	$(PY) -I scripts/test_system.py --build dist --container "$(CONTAINER)"
 
-package: venv ## build the wheel and the sdist into dist/
-	$(VENV)/bin/python -m hatchling build -d dist
+$(STANDALONE_VENV)/.installed: requirements/standalone.txt
+	$(PY) -m venv $(STANDALONE_VENV)
+	$(STANDALONE_VENV)/bin/pip install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
+		-r requirements/standalone.txt
+	touch $@
 
-smoke-package: package ## check the wheel and the sdist, and run rouseabout mcp from the wheel
-	$(PY) -I scripts/smoke_package.py dist --build-python $(abspath $(VENV)/bin/python)
+# CI's build, on its oldest runner image (Ubuntu 24.04, glibc 2.39): PY must be Python 3.14.
+standalone-native: $(STANDALONE_VENV)/.installed ## build the standalone executable here, against this glibc
+	$(STANDALONE_VENV)/bin/python -I scripts/build_standalone.py
+
+$(BUILD_VENV)/.installed: requirements/build.txt
+	$(PY) -m venv $(BUILD_VENV)
+	$(BUILD_VENV)/bin/pip install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
+		-r requirements/build.txt
+	touch $@
+
+# With the build backend alone (requirements/build.txt), into a folder of their own.
+package: $(BUILD_VENV)/.installed ## build the wheel and the sdist that PyPI gets, into dist/python
+	rm -rf dist/python
+	$(BUILD_VENV)/bin/python -m hatchling build -d dist/python
+
+smoke-package: package ## check the wheel and the sdist, rebuild the wheel from the sdist, run rouseabout mcp
+	$(PY) -I scripts/smoke_package.py dist/python --build-python $(abspath $(BUILD_VENV)/bin/python)
 
 # The harness needs the executable for its standalone and installer suites: built when missing
 # (CI hands it over from its build job).
