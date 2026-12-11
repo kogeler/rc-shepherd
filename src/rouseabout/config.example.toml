@@ -1,0 +1,120 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+# rouseabout configuration
+# Location: ~/.config/rouseabout/config.toml (or pass --config, an existing file)
+# Every key is optional; the values below are the defaults unless noted.
+# Apply changes with `rouseabout reload` (add --apply to restart servers
+# whose options changed; otherwise they pick them up on their next restart).
+
+[discovery]
+# rouseabout always runs one Remote Control server: the hub, whose sessions
+# (from the Claude app) list the projects found here, start a server for one
+# of them, track and stop them. A started project closes by itself after
+# `idle_stop` without activity. A project is a folder that Claude Code
+# trusts (run `rouseabout trust <path>` once) below one of the roots.
+# Folders that may hold projects. Narrow it, e.g. ["~/projects"].
+roots = ["~"]
+# How many levels below each root a project may be (0 = any depth). A depth
+# above 0 also lists the folders found under the roots, even unknown to Claude.
+# Folders inside hidden ones (.claude/worktrees, .cache...) are never projects,
+# nor is the home folder: Claude Code never saves its trust.
+depth = 0
+# Shallowest level below a root that counts (0 = a root itself can be one).
+# With projects in ~/projects/{work,personal}/<project>, roots = ["~/projects"],
+# depth = 2 and min_depth = 2 keep "work" and "personal" out.
+min_depth = 0
+# Only folders holding this entry count, e.g. ".git" ("" = any folder).
+project_marker = ""
+# Glob patterns matched on the folder name, or on the full path when the
+# pattern contains "/" or starts with "~". When `allow` is not empty, only
+# matching projects can be started. `deny` always wins over `allow`.
+allow = []
+deny = []
+interval = "60s"
+# Maximum number of running servers, the hub included (0 = unlimited).
+# Starting one more then closes the started project idle longest (at least
+# idle_after), or is refused. Above the limit (lowered, or after a restart),
+# idle and waiting projects are closed; working ones once they are idle.
+max_servers = 0
+
+[defaults]
+# Options of every project's server (not of the hub, whose options are fixed
+# but for capacity and create_session).
+# "" keeps this machine's Claude Code settings. Otherwise one of: default,
+# acceptEdits, auto, dontAsk, plan, bypassPermissions (the last one also
+# needs allow_bypass = true).
+permission_mode = ""
+# "same-dir": new sessions share the project folder.
+# "worktree": each new session gets its own git worktree.
+spawn = "same-dir"
+# Maximum concurrent sessions per project.
+capacity = 32
+# Settings file passed with --settings, absolute or ~/... (keep it where
+# sessions cannot write). Claude Code reads it once: after a change, `status`
+# flags the servers and `reload --apply` restarts them.
+settings = ""
+# Claude in Chrome for new sessions: "" (machine setting), "on" or "off".
+chrome = ""
+# Name shown in the Claude apps. Fields: {name}, {parent}, {host}.
+name_template = "{name}"
+# Keep one session open in the project folder (true) or let the app start
+# sessions itself (false passes --no-create-session-in-dir): an idle server
+# without a session uses less memory.
+create_session = true
+# Extra arguments appended to `claude remote-control`, as they are. Without
+# allow_bypass = true, only these flags are accepted: -v/--verbose,
+# -d/--debug[=filter], --debug-file, --remote-control-session-name-prefix,
+# --[no-]create-session-in-dir. Use the keys above for the rest.
+extra_args = []
+# Extra environment variables for the server and its sessions. Every session
+# can read them: no secrets. Outputs and the state file show the names only.
+# ROUSEABOUT_*, NOTIFY_SOCKET and WATCHDOG_* are refused. CLAUDE_CONFIG_DIR
+# (absolute or ~/...) gives the projects another Claude configuration, which
+# discovery, idle checks, `trust` and `login` then use too.
+env = {}
+
+[hub]
+# The hub runs in a read-only folder that rouseabout writes
+# (~/.local/state/rouseabout/hub), with its own Claude configuration
+# (~/.local/state/rouseabout/claude: log it in once with `rouseabout
+# login`). Its sessions may only use the tools of an MCP server that
+# rouseabout runs on 127.0.0.1: no shell, no files, no web.
+# MCP port on 127.0.0.1 (0 = any free port). A change applies when the
+# service restarts.
+port = 0
+# Its environment name in the Claude apps. Fields: {name}, {parent}, {host}.
+name = "hub"
+
+[supervisor]
+restart_backoff = { base = "5s", max = "5m", healthy_after = "10m" }
+# Time a server gets to exit after SIGTERM before SIGKILL.
+stop_timeout = "10s"
+# Do not start a new server while MemAvailable is below this (0 = no check).
+min_free_memory = 0
+# Command run (without a shell) after `on_failure_after` failures in a row.
+# It also runs at once when a server waits for you: the Claude login is
+# missing or expired, Remote Control is not enabled, or Claude Code is not
+# found. Placeholders: {name} {path} {code} {failures} {reason} ("login",
+# "remote", "claude" or "exit"). Example:
+# on_failure = "notify-send 'rouseabout' '{name} failed {failures} times'"
+on_failure = ""
+on_failure_after = 3
+# Claude Code: a name is looked up in the service's PATH (the one of the shell
+# `service install` ran from), then where Claude Code's installers put it
+# (~/.local/bin, ~/.claude/local). An absolute path (or ~/...) is used as it
+# is; a relative path is refused.
+# A file that another user owns or can write to is refused. `status` and
+# `doctor` show which one runs; `doctor` also compares it with your shell's.
+claude_bin = "claude"
+# After a Claude Code update, "idle" restarts each server on the new version
+# once its sessions are idle: nothing they started (a command, or what one
+# left in the background) still runs, and none of their transcripts changed
+# for `idle_after`. Idle sessions reattach on their own.
+# "off" waits for `rouseabout restart`.
+restart_on_update = "idle"
+idle_after = "30m"
+# Close a started project whose sessions have been idle this long (as for
+# idle_after, since the server started or was last asked for). "" = never.
+idle_stop = "4h"
+# "text" or "json" (one JSON object per line); a reload applies it.
+log_format = "text"

@@ -1,0 +1,5 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+# Standalone executable: PyInstaller, used by scripts/build_standalone.py on Python 3.14
+# (Linux amd64 and arm64). Regenerate: see doc/development.md.
+pyinstaller

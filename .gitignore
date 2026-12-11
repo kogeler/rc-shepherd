@@ -1,0 +1,13 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+.venv/
+__pycache__/
+.coverage
+*.egg-info/
+dist/
+build/
+.kill-test.log
+.migration.log
+coverage/
+
+tmp/

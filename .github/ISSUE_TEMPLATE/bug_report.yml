@@ -1,0 +1,39 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please remove any Remote Control link, session id or token from logs before posting.
+        For a security issue, use **Security → Report a vulnerability** instead of an issue.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ..."
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `rouseabout doctor` and `rouseabout status`
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant lines from `rouseabout service logs`
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "rouseabout 0.6.0, Claude Code 2.1.334, Ubuntu 24.04"
+    validations:
+      required: true

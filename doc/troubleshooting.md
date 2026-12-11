@@ -1,0 +1,49 @@
+# Troubleshooting
+
+Start with:
+
+```bash
+rouseabout doctor          # what is wrong, and the command that fixes it
+rouseabout status          # the servers, which Claude Code runs, the last error of each
+rouseabout service logs -f # what the supervisor and Claude Code print
+```
+
+## Common problems
+
+| Symptom | Fix |
+| --- | --- |
+| `the hub is not logged in to Claude` | `rouseabout login` |
+| `Remote Control is not enabled for the hub yet` | `rouseabout login` |
+| `Remote Control is not enabled in your Claude configuration yet` | `rouseabout login` (step 2: you answer Claude Code's question yourself) |
+| `not logged in to Claude: run claude auth login` | Projects' servers use your own login: `claude auth login` |
+| `Claude Code (claude) not found in …` | The service does not find `claude` in its `PATH`: run `rouseabout service install` from a shell where `claude` works, or set `claude_bin` to its absolute path |
+| `doctor`: the service runs another `claude` than your shell | Same fix, if it should use the same one |
+| A project is `skip … untrusted` | `rouseabout trust <path>` in a terminal |
+| A project is not listed at all | Check `roots`, `depth`, `min_depth`, `project_marker`, `allow`, `deny` ([Configuration](configuration.md)); `rouseabout list` shows why the others are skipped |
+| `max_servers (N) reached and no started project is idle` | Stop one (`rouseabout close`, or ask the hub), or raise `max_servers` |
+| `its sessions are working` when closing | Wait, or `close --force` (interrupts their work) |
+| `another supervisor … already uses …` | Only one supervisor per state folder: stop the other one (`rouseabout service status`) |
+| The service stops when you log out | `sudo loginctl enable-linger "$USER"` |
+| `hub not started: the hub would keep tools that cannot be denied` | A Claude Code update added a tool rouseabout cannot remove: the hub stays down rather than run with it. Update rouseabout |
+| `hub not started: its sessions would not get rouseabout's tools` | The tool check did not see the hub's MCP tools: the hub could do nothing. See `service logs`; if a Claude Code update changed how MCP servers load, update rouseabout |
+| `the hub's files are in use` | `rouseabout login` is setting the hub up (the hub waits for it), or a second supervisor with another runtime folder (`XDG_RUNTIME_DIR`) runs this hub: stop that one |
+| `cannot read …/claude/.claude.json … fix or remove it` | The hub's own Claude configuration is broken: remove the file and run `rouseabout login` again |
+| `doctor`: a Remote Control started by hand runs in the hub folder | It has none of the hub's restrictions, and rouseabout never takes it for the hub: stop it |
+| `state`/`status`: `served manually` | You started `claude rc` in that project yourself: rouseabout leaves it alone, and takes over when it exits |
+| `a supervisor still runs (pid N)` from `uninstall --purge` | Nothing was removed: stop it (`systemctl --user stop rouseabout`, or the `rouseabout run` you started), then run it again |
+| `invalid configuration: … not found` | The file given with `--config` does not exist: check its path (a relative one is read from the current folder) |
+| `cannot start the hub's MCP server on 127.0.0.1:PORT` | Another program uses `[hub] port`: free it, or set `port = 0` (any free port) and restart the service |
+| `status`: `settings file changed` | Claude Code starts no new session on that server until it restarts: `rouseabout reload --apply` |
+| A started project never closes | Something its sessions started still runs (a dev server, `tmux`…): it counts as work. Stop it, or `rouseabout close --force` |
+
+## Limitations
+
+- The machine must stay on: sessions run here, the apps only display them.
+- `claude remote-control` serves only the folder it starts in, and the app can only pick among running servers: a project is reachable once started. That is what the hub is for.
+- Restarting a server interrupts the work in progress in its sessions. Remote Control keeps its environment, so existing sessions reattach on their own; an old one may refuse to ("Session failed" in the logs): start a new session from the app.
+- After a Claude Code update, a server whose sessions keep working keeps the old version until they pause for `idle_after`, or until you run `restart` (always with `restart_on_update = "off"`).
+- In `same-dir` mode, sessions of a project share one checkout; use `spawn = "worktree"` to isolate them.
+- An idle server uses about 120-200 MB of RAM (`status` shows each one's memory, its sessions included).
+- The hub has its own Claude login; the projects' servers use yours. If a login expires, the servers using it wait until you log in again.
+- Sessions run inside the service, so what their own programs log (`sudo`, `docker`…) lands in its journal too: `service logs` shows only rouseabout's lines, `service logs --all` everything.
+- Linux only (systemd and `/proc`).

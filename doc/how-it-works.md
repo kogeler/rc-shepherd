@@ -1,0 +1,73 @@
+# How it works
+
+## The pieces
+
+One process, `rouseabout run`, started by the systemd user unit:
+
+- **the supervisor loop**: discovery, starting and restarting servers, idle and update checks, process tracking, the state file; it wakes every second, or at once on a request;
+- **the MCP server**: a thread serving the hub's four tools on `127.0.0.1`; every call runs in the loop;
+- **the servers**: one `claude remote-control` per started project, plus the hub's, each a child process leading its own process session.
+
+The CLI talks to it through the runtime folder (`$XDG_RUNTIME_DIR/rouseabout`): it reads `state.json`, drops requests into `requests/` and wakes the loop with `SIGUSR1`. `SIGHUP` reloads the configuration. Before it signals anything, the CLI checks that the pid in `state.json` holds the folder's lock: a state file left by a supervisor that died may name a pid reused since.
+
+- `open` and `close` wait until the supervisor has handled their request (`state.json` lists the latest ids), then for its outcome: nothing they show comes from before the request.
+- A request nobody handled within 5 minutes (the supervisor was down) is dropped; an unknown or malformed one is ignored, never taken for a restart.
+
+## Discovery
+
+A project is a folder that Claude Code trusts, listed in `~/.claude.json` below a root (with a `depth` above 0, the folders found under the roots are listed too, the roots themselves when `min_depth` is 0). [Configuration](configuration.md#discovery-which-folders-are-projects) narrows it. Discovery runs every `interval`, on `reload`, on every start request, and before a project's server is started or started again: a request from the hub or `open` is never trusted alone. The started projects are recorded in `open.json`; one that stops being eligible is closed.
+
+A folder reached through a symbolic link must pass the rules as the folder it leads to as well (the home folder, rouseabout's own folders, `deny`, `allow`): the server runs there. A name (`api`, `work/api`) means the same from any folder; only a path (`./api`, `~/…`, `/…`) is read from the current one.
+
+## A server's life
+
+- **Command.** `claude remote-control --spawn <mode> --capacity <n> --name <name> [...]`, in the project folder, with the service's environment and `[defaults]`. The service's own `CLAUDE_CONFIG_DIR`, if any, is not passed on: projects use the Claude configuration that discovery reads (`~/.claude.json`, or `[defaults].env`'s `CLAUDE_CONFIG_DIR`). Its output goes to the journal, each line once (Claude Code redraws its screen in place).
+- **Restarts.** A server that exits is started again after 5 s, then 10 s, 20 s… up to 5 minutes; the delay resets after 10 minutes of healthy run. After `on_failure_after` failures in a row, `on_failure` runs once.
+- **Needs you.** A missing or expired login, Remote Control not enabled (Claude Code asks, or its configuration has no answer recorded), or no usable `claude`: the server waits at the longest delay, `status` and `doctor` say what to do, and `on_failure` runs at once with `{reason}` set to `login`, `remote` or `claude`.
+- **Started by hand.** If you run `claude rc` yourself in a project folder rouseabout would start, it is left alone: `status` says `served manually`, `open` reports it, `close` forgets the project but leaves that server running, `restart` refuses it. rouseabout takes over when it exits. The hub's folder is the exception: a server started there by hand is never taken for the hub (`doctor` warns about it).
+- **Memory.** A server waiting for `min_free_memory` checks again every 10 s.
+- **Stopping.** SIGTERM to its process group (the server and what stayed in it), SIGKILL after `stop_timeout`, then what it started elsewhere (see below).
+
+## Idle
+
+A server is idle when nothing its sessions started still runs, and nothing changed, since it started or was last asked for, in the transcripts of its project or of its sessions' folders (worktrees). Claude Code runs each command of a session in a process session of its own, where what the command leaves in the background stays too: any of them running means work. A session's helpers (its MCP servers) stay in the session's own process session and do not count. Idle time drives:
+
+- `idle_stop`: a started project idle this long is closed (checked every 30 s);
+- `restart_on_update = "idle"`: after a Claude Code update, a server moves to the new version once idle for `idle_after`;
+- `max_servers`: only a project idle for `idle_after` (or one waiting to start again) can be closed to make room. When more projects are started than the limit allows (restored after a restart, or a lowered limit), the ones waiting to start go first, oldest first, then idle ones; working ones stay until they are idle.
+
+## Claude Code
+
+- **Which one.** `claude_bin` is looked up the same way everywhere: in the service's `PATH` (written into the unit by `service install`), then in `~/.local/bin` and `~/.claude/local`, where Claude Code's installers put it; an absolute path is used as it is. The service never runs your login shell to learn a `PATH`: that would run your shell start-up files at every start.
+- **Updates.** Each server remembers the Claude Code it started with: the file (also when an update replaces it in place) and its `--version`. After an update, `status` and `doctor` flag the servers still on the old one; idle sessions reattach on their own after the restart.
+- **Settings files.** Claude Code reads a server's `--settings` file once, when it starts, and starts no session after the file changes until the server restarts. `status` flags such a server, `open` and `start_session` report it instead of "ready", and `reload --apply` restarts it.
+- **Names.** The environment name `open`, `start_session`, `list_sessions` and `status` show is the one the server was started with, also after a reload changed `name_template`; for a server started by hand it is unknown.
+
+## Nothing escapes it
+
+- Every server leads its own process session and carries two marks in its environment: `ROUSEABOUT_OWNER=<state folder>` and `ROUSEABOUT_SERVER=<an id of this start>`. Everything it starts inherits them, wherever it goes: its Claude sessions, their commands (which Claude Code runs in process sessions of their own), what those leave in the background.
+- A marked process whose server does not run any more is stopped (SIGTERM, then SIGKILL after `stop_timeout` if it still carries the same server's mark: its pid may have been reused): when a server dies alone, when one is stopped or closed, every `interval`, at shutdown, and at startup, for what a supervisor killed outright left behind. That includes a program a session detached on purpose (a `tmux` server, say): it lives as long as its project's server. Up to three passes take what the stopped processes start meanwhile; anything after that, the next cleanup.
+- Signals go to two kinds of processes only: a server's own process group (only its descendants can be in it), and processes that carry this state folder's mark.
+- The marks are environment variables, so the tracking has limits: a program that clears its environment (`env -i`), or one whose environment cannot be read (a setuid program such as `sudo`), is not seen once it leaves its server's process group. Memory counts the server's process tree and every process with its mark.
+- One supervisor per state folder: a lock there, and a second `run` exits with code 75. One supervisor per hub too: a second supervisor with another runtime folder (another `XDG_RUNTIME_DIR`) does not start the hub (see [The hub](hub.md#its-lifecycle)).
+
+## The service
+
+- A systemd notify unit with a watchdog: the supervisor reports readiness as soon as it takes requests (before the hub has started), then pings every second, also during long waits (stopping servers and what they left). While it starts and while it stops, each ping also extends systemd's start or stop timeout, which knows nothing of `stop_timeout`. Checking the hub's tools takes two short `claude` runs of at most 30 s each, well within the watchdog's 120 s. If it hangs, systemd restarts it, with its servers.
+- The loop sleeps on a pipe: an MCP call writes to it, and so do signals (Python's `signal.set_wakeup_fd`), whose handlers only set flags.
+- Stopping it stops every server and what they started. An invalid configuration at startup exits with code 78, and systemd does not restart it in a loop.
+- Started projects are restored after a restart of the service; after a reboot only the hub starts.
+
+## State
+
+| File | What |
+| --- | --- |
+| `$XDG_RUNTIME_DIR/rouseabout/state.json` | What `status` shows; written every second, removed at a clean stop |
+| `$XDG_RUNTIME_DIR/rouseabout/open.json` | The started projects and when each was last asked for |
+| `$XDG_RUNTIME_DIR/rouseabout/hub-settings.json` | The hub's settings (its tools), written before each start of the hub |
+| `$XDG_RUNTIME_DIR/rouseabout/requests/` | Requests from the CLI |
+| `$XDG_RUNTIME_DIR/rouseabout/supervisor.lock` | One supervisor at a time; the CLI checks who holds it |
+| `~/.local/state/rouseabout/` | The hub's folder, its Claude configuration and login, the setup folder |
+| `~/.local/state/rouseabout/hub.lock` | Who may write the hub's files now: the supervisor while it prepares or runs the hub, `login` while it sets it up |
+
+Without `XDG_RUNTIME_DIR`, the runtime folder is `/tmp/rouseabout-<uid>`. It must be a folder owned by you; rouseabout closes it to other users.

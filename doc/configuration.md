@@ -1,0 +1,61 @@
+# Configuration
+
+`~/.config/rouseabout/config.toml`, or the file given with `--config` (which must exist, but for `config init`). Every key is optional; unknown keys are refused. `rouseabout config init` writes the commented [example](../src/rouseabout/config.example.toml), `config check` validates the file, `config show` prints the effective configuration as JSON.
+
+Changes apply with `rouseabout reload`; a server picks up changed options at its next start, or at once with `reload --apply` (which restarts it).
+
+Durations are written like `"90s"`, `"30m"`, `"4h"`, `"7d"` (a number counts seconds; `nan` and `inf` are refused); sizes like `"512MiB"`, `"1GiB"`. Paths are absolute or start with `~/`.
+
+## [discovery]: which folders are projects
+
+A project is a folder that Claude Code trusts (in `~/.claude.json`), below one of the roots. The home folder and folders inside hidden ones (`.claude/worktrees`, `.cache`…) never are.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `roots` | `["~"]` | Folders that may hold projects |
+| `depth` | `0` | How many levels below a root a project may be (`0`: any). Above `0`, the folders found under the roots are listed too, even unknown to Claude, so `list` can say why they cannot be started |
+| `min_depth` | `0` | Shallowest level that counts (`0`: a root itself can be a project) |
+| `project_marker` | `""` | Only folders holding this entry count, e.g. `".git"` |
+| `allow` | `[]` | Glob patterns on the folder name, or on the full path when the pattern contains `/` or starts with `~`. When not empty, only matching folders can be started |
+| `deny` | `[]` | Same patterns; `deny` always wins over `allow` |
+| `interval` | `"60s"` | How often discovery runs; a started project that is no longer eligible is closed then |
+| `max_servers` | `0` | Maximum running servers, the hub included (`0`: no limit). Starting one more closes the started project idle longest (at least `idle_after`), or is refused. Above the limit (a lowered limit, or after a restart), idle and waiting projects are closed; working ones once idle |
+
+## [defaults]: options of every project's server
+
+The hub's options are fixed and ignore these, but for `capacity` and `create_session`, which change no right.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `permission_mode` | `""` | `""` keeps this machine's Claude Code settings. Otherwise `default`, `acceptEdits`, `auto`, `dontAsk`, `plan` or `bypassPermissions` (which also needs `allow_bypass = true`) |
+| `spawn` | `"same-dir"` | `"same-dir"`: sessions share the project folder. `"worktree"`: each new session gets its own git worktree |
+| `capacity` | `32` | Maximum concurrent sessions per project |
+| `settings` | `""` | Settings file passed with `--settings`, absolute or `~/…`. Keep it where sessions cannot write. Claude Code reads it once: after a change, `status` flags the servers and `reload --apply` restarts them |
+| `chrome` | `""` | Claude in Chrome for new sessions: `""` (machine setting), `"on"` or `"off"` |
+| `name_template` | `"{name}"` | Environment name in the app. Fields: `{name}`, `{parent}`, `{host}` |
+| `create_session` | `true` | Keep one session open in the folder; `false` passes `--no-create-session-in-dir` (the app starts sessions itself, and an idle server uses less memory) |
+| `extra_args` | `[]` | Arguments appended to `claude remote-control`. Without `allow_bypass`, only `-v`/`--verbose`, `-d`/`--debug[=filter]`, `--debug-file`, `--remote-control-session-name-prefix`, `--[no-]create-session-in-dir` |
+| `env` | `{}` | Extra environment variables for the server and its sessions, which can read them: no secrets. `ROUSEABOUT_*`, `NOTIFY_SOCKET` and `WATCHDOG_*` are refused (rouseabout's marks, the hub's MCP access, systemd's socket). `CLAUDE_CONFIG_DIR` (absolute or `~/…`) gives the projects another Claude configuration: discovery, idle checks, `trust` and `login` then use it too. The service's own `CLAUDE_CONFIG_DIR`, or your shell's, is never used for projects |
+| `allow_bypass` | `false` | Allows `bypassPermissions` and any `extra_args` flag |
+
+## [hub]
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `port` | `0` | Port of the hub's MCP server on `127.0.0.1` (`0`: any free port). A change applies when the service restarts |
+| `name` | `"hub"` | The hub's environment name in the app. Fields: `{name}`, `{parent}`, `{host}` |
+
+## [supervisor]
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `idle_stop` | `"4h"` | Close a started project idle this long (`""`: never) |
+| `restart_on_update` | `"idle"` | After a Claude Code update, `"idle"` restarts each server on the new version once its sessions are idle; `"off"` waits for `rouseabout restart` |
+| `idle_after` | `"30m"` | How long sessions must be idle for that restart, and before a project can be closed to make room ([what idle means](how-it-works.md#idle)) |
+| `restart_backoff` | `{ base = "5s", max = "5m", healthy_after = "10m" }` | Delay before restarting a server that exited: `base`, doubled each time up to `max`; reset after `healthy_after` of healthy run |
+| `stop_timeout` | `"10s"` | Time a server gets to exit after SIGTERM, before SIGKILL |
+| `min_free_memory` | `0` | Do not start a server while `MemAvailable` is below this (`0`: no check) |
+| `on_failure` | `""` | Command run (without a shell) after `on_failure_after` failures in a row, and at once when a login is missing or Remote Control is not enabled. Placeholders: `{name}`, `{path}`, `{code}`, `{failures}`, `{reason}` (`login`, `remote`, `claude` or `exit`). Example: `notify-send 'rouseabout' '{name}: {reason}'` |
+| `on_failure_after` | `3` | See `on_failure` |
+| `claude_bin` | `"claude"` | Claude Code. A name is looked up in the service's `PATH`, then in `~/.local/bin` and `~/.claude/local`; an absolute path (or `~/…`) is used as it is; a relative path is refused. A file that another user owns or can write to is refused |
+| `log_format` | `"text"` | `"text"` or `"json"` (one object per line); a reload applies it |

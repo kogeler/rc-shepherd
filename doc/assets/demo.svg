@@ -1,0 +1,58 @@
+<!-- Copyright (c) 2026 kogeler · SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" width="692" height="438" viewBox="0 0 692 438" role="img" aria-label="rouseabout demo: install from a clone, log the hub in, install the service, list projects, start one, show status">
+<style>text{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace;white-space:pre}
+@keyframes v0{0%,3.440%{opacity:0}3.499%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes t0{0%,3.499%{width:18.0px}13.207%,98.251%{width:351.0px}100%{width:18.0px}}
+#c0 rect{animation:t0 17.15s infinite;animation-timing-function:steps(37,end)}
+@keyframes v1{0%,15.190%{opacity:0}15.248%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v2{0%,19.738%{opacity:0}19.796%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes t2{0%,19.796%{width:18.0px}23.994%,98.251%{width:162.0px}100%{width:18.0px}}
+#c2 rect{animation:t2 17.15s infinite;animation-timing-function:steps(16,end)}
+@keyframes v3{0%,25.977%{opacity:0}26.035%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v4{0%,29.359%{opacity:0}29.417%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes t4{0%,29.417%{width:18.0px}36.239%,98.251%{width:252.0px}100%{width:18.0px}}
+#c4 rect{animation:t4 17.15s infinite;animation-timing-function:steps(26,end)}
+@keyframes v5{0%,38.222%{opacity:0}38.280%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v6{0%,42.770%{opacity:0}42.828%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes t6{0%,42.828%{width:18.0px}46.764%,98.251%{width:153.0px}100%{width:18.0px}}
+#c6 rect{animation:t6 17.15s infinite;animation-timing-function:steps(15,end)}
+@keyframes v7{0%,48.746%{opacity:0}48.805%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v8{0%,49.796%{opacity:0}49.854%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v9{0%,50.845%{opacity:0}50.904%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v10{0%,55.394%{opacity:0}55.452%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes t10{0%,55.452%{width:18.0px}60.437%,98.251%{width:189.0px}100%{width:18.0px}}
+#c10 rect{animation:t10 17.15s infinite;animation-timing-function:steps(19,end)}
+@keyframes v11{0%,62.420%{opacity:0}62.478%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v12{0%,66.968%{opacity:0}67.026%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes t12{0%,67.026%{width:18.0px}71.487%,98.251%{width:171.0px}100%{width:18.0px}}
+#c12 rect{animation:t12 17.15s infinite;animation-timing-function:steps(17,end)}
+@keyframes v13{0%,73.469%{opacity:0}73.528%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v14{0%,74.519%{opacity:0}74.577%,98.251%{opacity:1}100%{opacity:0}}
+@keyframes v15{0%,75.569%{opacity:0}75.627%,98.251%{opacity:1}100%{opacity:0}}
+@media (prefers-reduced-motion: reduce){*{animation:none!important;opacity:1!important}clipPath rect{width:100%!important}}</style>
+<rect width="692" height="438" rx="10" fill="#0f1115"/>
+<rect width="692" height="32" rx="10" fill="#161a21"/><rect y="22" width="692" height="10" fill="#161a21"/>
+<circle cx="20" cy="16" r="6" fill="#3a404b"/><circle cx="40" cy="16" r="6" fill="#3a404b"/><circle cx="60" cy="16" r="6" fill="#3a404b"/>
+<clipPath id="c0"><rect x="22" y="48" height="23" width="0"/></clipPath>
+<g style="animation:v0 17.15s infinite" clip-path="url(#c0)"><text x="22" y="63" textLength="351.0"><tspan fill="#4ade80">$ </tspan><tspan fill="#d1d7e0">sh rouseabout/install.sh --no-service</tspan></text></g>
+<text x="22" y="86" textLength="459.0" style="animation:v1 17.15s infinite;opacity:0"><tspan fill="#d1d7e0">installed rouseabout 0.9.0: ~/.local/bin/rouseabout</tspan></text>
+<clipPath id="c2"><rect x="22" y="94" height="23" width="0"/></clipPath>
+<g style="animation:v2 17.15s infinite" clip-path="url(#c2)"><text x="22" y="109" textLength="162.0"><tspan fill="#4ade80">$ </tspan><tspan fill="#d1d7e0">rouseabout login</tspan></text></g>
+<text x="22" y="132" textLength="180.0" style="animation:v3 17.15s infinite;opacity:0"><tspan fill="#d1d7e0">the hub is logged in</tspan></text>
+<clipPath id="c4"><rect x="22" y="140" height="23" width="0"/></clipPath>
+<g style="animation:v4 17.15s infinite" clip-path="url(#c4)"><text x="22" y="155" textLength="252.0"><tspan fill="#4ade80">$ </tspan><tspan fill="#d1d7e0">rouseabout service install</tspan></text></g>
+<text x="22" y="178" textLength="261.0" style="animation:v5 17.15s infinite;opacity:0"><tspan fill="#d1d7e0">service installed and started</tspan></text>
+<clipPath id="c6"><rect x="22" y="186" height="23" width="0"/></clipPath>
+<g style="animation:v6 17.15s infinite" clip-path="url(#c6)"><text x="22" y="201" textLength="153.0"><tspan fill="#4ade80">$ </tspan><tspan fill="#d1d7e0">rouseabout list</tspan></text></g>
+<text x="22" y="224" textLength="468.0" style="animation:v7 17.15s infinite;opacity:0"><tspan fill="#4ade80">avail</tspan><tspan fill="#d1d7e0">  ~/code/api   (available: rouseabout open api)</tspan></text>
+<text x="22" y="247" textLength="468.0" style="animation:v8 17.15s infinite;opacity:0"><tspan fill="#4ade80">avail</tspan><tspan fill="#d1d7e0">  ~/code/web   (available: rouseabout open web)</tspan></text>
+<text x="22" y="270" textLength="549.0" style="animation:v9 17.15s infinite;opacity:0"><tspan fill="#7d8590">skip</tspan><tspan fill="#d1d7e0">   ~/code/demo  </tspan><tspan fill="#7d8590">(untrusted: rouseabout trust ~/code/demo)</tspan></text>
+<clipPath id="c10"><rect x="22" y="278" height="23" width="0"/></clipPath>
+<g style="animation:v10 17.15s infinite" clip-path="url(#c10)"><text x="22" y="293" textLength="189.0"><tspan fill="#4ade80">$ </tspan><tspan fill="#d1d7e0">rouseabout open api</tspan></text></g>
+<text x="22" y="316" textLength="414.0" style="animation:v11 17.15s infinite;opacity:0"><tspan fill="#d1d7e0">opened api as &quot;api&quot;: pick it in the Claude app</tspan></text>
+<clipPath id="c12"><rect x="22" y="324" height="23" width="0"/></clipPath>
+<g style="animation:v12 17.15s infinite" clip-path="url(#c12)"><text x="22" y="339" textLength="171.0"><tspan fill="#4ade80">$ </tspan><tspan fill="#d1d7e0">rouseabout status</tspan></text></g>
+<text x="22" y="362" textLength="549.0" style="animation:v13 17.15s infinite;opacity:0"><tspan fill="#7d8590">supervisor pid 2731 · config ~/.config/rouseabout/config.toml</tspan></text>
+<text x="22" y="385" textLength="504.0" style="animation:v14 17.15s infinite;opacity:0"><tspan fill="#d1d7e0">hub        · </tspan><tspan fill="#4ade80">running</tspan><tspan fill="#7d8590"> · pid 2733 · up 40s · 182 MiB · hub</tspan></text>
+<text x="22" y="408" textLength="531.0" style="animation:v15 17.15s infinite;opacity:0"><tspan fill="#d1d7e0">api        · </tspan><tspan fill="#4ade80">running</tspan><tspan fill="#7d8590"> · pid 2741 · up 6s · 296 MiB · started</tspan></text>
+</svg>
