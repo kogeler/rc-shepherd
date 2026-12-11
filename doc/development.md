@@ -98,6 +98,8 @@ The version lives in `.version`; `CHANGELOG.md` needs a `## X.Y.Z` section for i
 
 A pull request that leaves `.version` alone passes once that version is released.
 
+Its body is written by its author; the `PR body` workflow (`pr-body.yml`) adds at its end, between two hidden markers, the changelog section of the version it releases (or a line saying it releases nothing), and writes it again at every push: `python3 -I scripts/release_meta.py pr-body` builds it. Change that part in `CHANGELOG.md`, not in the body. It runs for this repository's branches only (a fork's pull request gets no write token), and leaves a body edited while it ran alone (re-run the job).
+
 Every push to `main` looks at what is published of `.version` (the GitHub release, PyPI, the registry) and does what is missing, each step once. So when a step fails:
 
 - Fix the cause, then re-run the failed job, or push the fix: the next run takes up where this one stopped. Nothing is published twice.
@@ -109,7 +111,7 @@ Afterwards check the release (`gh release download vX.Y.Z` and `sha256sum -c SHA
 
 ## CI
 
-Branch protection needs one required check: `CI result`. It fails unless every CI job succeeded, so renamed or added jobs need no settings change. Actions are pinned to commit SHAs, downloaded tools (gitleaks, actionlint, mcp-publisher) to a version and a SHA-256 in one table (`scripts/ci_tools.py`, which also runs the MCP Registry steps), Python packages to hashes; checkouts keep no credentials, and only the jobs that publish releases get a write token (PyPI and the MCP Registry: an OIDC token, nothing stored). The workflows hold what is GitHub's own (artifacts, releases, tokens); the steps themselves are `make` targets and scripts that run the same way here (`make lint test`, `make actionlint`, `make standalone-native`, `make smoke-package`). The `Tests` jobs run the tests of the Python code on Python 3.11 to 3.14; the `System` jobs run the podman harness on Ubuntu 26.04 and Debian 13, amd64 and arm64, with the executables of the `Standalone` jobs (a pull request's candidate is published only once they pass). The `Python package` job builds the wheel and the sdist that the release publishes, smoke-tests them and validates the MCP Registry entry.
+Branch protection needs one required check: `CI result`. It fails unless every CI job succeeded, so renamed or added jobs need no settings change. Actions are pinned to commit SHAs, downloaded tools (gitleaks, actionlint, mcp-publisher) to a version and a SHA-256 in one table (`scripts/ci_tools.py`, which also runs the MCP Registry steps), Python packages to hashes; checkouts keep no credentials, and only the jobs that publish releases get a write token (PyPI and the MCP Registry: an OIDC token, nothing stored), besides `PR body`, whose token may edit pull requests and nothing else. The workflows hold what is GitHub's own (artifacts, releases, tokens); the steps themselves are `make` targets and scripts that run the same way here (`make lint test`, `make actionlint`, `make standalone-native`, `make smoke-package`). The `Tests` jobs run the tests of the Python code on Python 3.11 to 3.14; the `System` jobs run the podman harness on Ubuntu 26.04 and Debian 13, amd64 and arm64, with the executables of the `Standalone` jobs (a pull request's candidate is published only once they pass). The `Python package` job builds the wheel and the sdist that the release publishes, smoke-tests them and validates the MCP Registry entry.
 
 ## Visual assets
 
