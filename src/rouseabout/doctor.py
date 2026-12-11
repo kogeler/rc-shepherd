@@ -97,6 +97,9 @@ def checks(cfg: Config, env: dict[str, str], run=subprocess.run, which=shutil.wh
     opts = cfg.defaults
     if opts.permission_mode == "bypassPermissions":
         results.append(("warning", "defaults: bypassPermissions is enabled (allow_bypass = true)"))
+    hub_mode = cfg.hub.permission_mode or opts.permission_mode
+    results.append(("ok", f"hub: projects it starts run in {hub_mode or 'the settings'} permission mode, unless "
+                          "the person asks for another ([hub].permission_mode)"))
     if opts.extra_args:
         results.append(("warning", f"defaults: extra_args passed to claude: {shlex.join(opts.extra_args)}"))
     if opts.env:

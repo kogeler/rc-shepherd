@@ -672,15 +672,27 @@ def test_local_start_session(env, demand, kills):
     demand_state(env, [])
     assert use(local(env)[0], "start_session", project="nope") == "error: unknown project: nope (see `rouseabout list`)"
 
+    asked = []
+
     def up(sup):
-        demand_state(env, [project(demand["web"], "web", since=sup.now - 5, environment="work/web")],
+        asked.append(sup.request())
+        demand_state(env, [project(demand["web"], "web", since=sup.now - 5, environment="work/web",
+                                   options={"permission_mode": "bypassPermissions"})],
                      handled=[sup.request()["id"]])
 
     tools, sup = local(env, up)
     assert use(tools, "start_session", project="~/projects/work/web") == {  # a path: from the home folder
         "project": "web", "environment": "work/web", "already_open": False, "status": "running",
+        "permission_mode": "bypassPermissions",
         "next": "pick this environment in the Claude app and start a session there"}
     assert sup.calls == 1 and kills == [(4242, signal.SIGUSR1)]
+    # No mode asked for: the supervisor picks [hub].permission_mode for a new project.
+    assert {k: v for k, v in asked[-1].items() if k != "id"} == {
+        "action": "open", "path": str(demand["web"]), "tool": True}
+    assert use(tools, "start_session", project="web", permission_mode="plan")["status"] == "running"
+    assert asked[-1]["permission_mode"] == "plan"
+    assert use(tools, "start_session", project="web", permission_mode="yolo") == (
+        "error: permission_mode must be one of: bypassPermissions, acceptEdits, auto, default, plan, dontAsk")
     from rouseabout.activation import open_file, save_open
     from rouseabout.config import default_state_file
     save_open(open_file(default_state_file(env)), {demand["web"]: 1.0})
@@ -713,7 +725,7 @@ def test_local_start_session(env, demand, kills):
 
 def test_local_list_and_stop_sessions(env, demand, kills):
     web = project(demand["web"], "web", opened_at=5.0, since=900.0, idle_since=940.0, memory=300 * 2**20,
-                  environment="work/web")
+                  environment="work/web", options={"permission_mode": ""})
     demand_state(env, [HUB, web], idle_stop=3600, claude={"path": "/x/claude", "version": "2.1.341"})
     tools, _ = local(env)
     listing = use(tools, "list_sessions")
@@ -722,7 +734,16 @@ def test_local_list_and_stop_sessions(env, demand, kills):
     assert listing["sessions"][1] == {
         "name": "web", "path": str(demand["web"]), "state": "open", "environment": "work/web", "status": "running",
         "pid": 7, "up_seconds": 100, "memory_mib": 300, "idle_seconds": 60, "working": False,
-        "claude_version": None, "outdated": False, "closes_in_seconds": 3540}
+        "claude_version": None, "outdated": False, "permission_mode": "from Claude Code's settings",
+        "closes_in_seconds": 3540}
+    # A supervisor that does not say (no options), or a server started by hand: unknown.
+    demand_state(env, [{**web, "options": None}, project(demand["api"], "work/api", status="served manually",
+                                                         options={"permission_mode": "plan"})])
+    assert [s["permission_mode"] for s in use(tools, "list_sessions")["sessions"]] == [None, None]
+    demand_state(env, [web, project(demand["api"], "work/api", options={"permission_mode": 5})])
+    assert [s["permission_mode"] for s in use(tools, "list_sessions")["sessions"]] == [
+        "from Claude Code's settings", None]
+    demand_state(env, [HUB, web], idle_stop=3600, claude={"path": "/x/claude", "version": "2.1.341"})
     assert use(tools, "stop_session", project="hub") == "error: hub: the hub is never closed"
     assert use(tools, "stop_session", project="nope") == "error: unknown project: nope (see list_sessions)"
     tools, sup = local(env, lambda s: demand_state(env, [HUB, web], handled=[s.request()["id"]]))

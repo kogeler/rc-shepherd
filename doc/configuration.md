@@ -37,7 +37,7 @@ The hub's options are fixed and ignore these, but for `capacity` and `create_ses
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `permission_mode` | `""` | `""` keeps this machine's Claude Code settings. Otherwise `default`, `acceptEdits`, `auto`, `dontAsk`, `plan` or `bypassPermissions` (which also needs `allow_bypass = true`) |
+| `permission_mode` | `""` | `""` keeps this machine's Claude Code settings. Otherwise `default`, `acceptEdits`, `auto`, `dontAsk`, `plan` or `bypassPermissions` (which also needs `allow_bypass = true`). Projects started from the hub or `rouseabout mcp` use `[hub].permission_mode` instead |
 | `spawn` | `"same-dir"` | `"same-dir"`: sessions share the project folder. `"worktree"`: each new session gets its own git worktree |
 | `capacity` | `32` | Maximum concurrent sessions per project |
 | `settings` | `""` | Settings file passed with `--settings`, absolute or `~/…`. Keep it where sessions cannot write. Claude Code reads it once: after a change, `status` flags the servers and `reload --apply` restarts them |
@@ -54,6 +54,7 @@ The hub's options are fixed and ignore these, but for `capacity` and `create_ses
 | --- | --- | --- |
 | `port` | `0` | Port of the hub's MCP server on `127.0.0.1` (`0`: any free port). A change applies when the service restarts |
 | `name` | `"hub"` | The hub's environment name in the app. Fields: `{name}`, `{parent}`, `{host}` |
+| `permission_mode` | `"bypassPermissions"` | Permission mode of a project started through the MCP tools (the hub's, or `rouseabout mcp`) when none is asked for: one of the modes of `[defaults]`, without needing `allow_bypass`. `""`: `[defaults].permission_mode`. See [Permission modes](hub.md#permission-modes) |
 
 ## [supervisor]
 

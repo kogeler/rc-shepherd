@@ -9,11 +9,28 @@ Four tools of an MCP server that the supervisor runs on `127.0.0.1`:
 | Tool | What it does |
 | --- | --- |
 | `list_projects` | The projects that can be started, the running ones (also one served by a Remote Control started by hand), and the ones that are not trusted yet, which say to run `rouseabout trust <path>`. Folders that are gone or that the configuration leaves out are not named (`rouseabout list` shows them) |
-| `start_session` | Starts a project's server, named as in `list_projects` (`api`, `work/api`) or by path, waits until it is up and returns the environment name to pick in the app (the name the server runs with); a server whose settings file changed since it started is reported, not "ready" |
-| `list_sessions` | The running servers: environment name, state, memory, idle time, when a started one closes, and the Claude Code version each one runs (an older one until it restarts after an update) |
+| `start_session` | Starts a project's server, named as in `list_projects` (`api`, `work/api`) or by path, waits until it is up and returns the environment name to pick in the app (the name the server runs with) and the permission mode its sessions run in; a server whose settings file changed since it started is reported, not "ready". `permission_mode` (optional) sets that mode: see [Permission modes](#permission-modes) |
+| `list_sessions` | The running servers: environment name, state, memory, idle time, when a started one closes, the permission mode of a project's sessions, and the Claude Code version each one runs (an older one until it restarts after an update) |
 | `stop_session` | Stops a started project; refused while its sessions work, unless `force`. A server started by hand is left running: the project is only forgotten |
 
 The hub can only name a project that discovery lists: never an arbitrary folder. The supervisor checks every request against discovery itself, and refuses to stop the hub.
+
+### Permission modes
+
+A project's server passes its permission mode to every session it starts (`claude remote-control --permission-mode`). Started with `start_session`, a project gets the one the person asks the hub for, else `[hub].permission_mode`: **`bypassPermissions` by default**, full access, so that a session driven from the phone does not ask before every command. The hub's instructions tell it to leave the mode out unless the person asks for one.
+
+| `permission_mode` | Its sessions |
+| --- | --- |
+| `bypassPermissions` | Run every tool without asking (the default) |
+| `acceptEdits` | Edit files without asking; commands and other tools ask first |
+| `auto` | A classifier lets safe actions run and asks about risky ones |
+| `default` | Ask the first time each tool is used |
+| `plan` | Read-only: explore and propose a plan; edits and commands wait for approval |
+| `dontAsk` | Run only what the project's settings allow; refuse the rest without asking |
+
+- Without a mode, a project already started keeps its own. Asking for another one restarts its server in it once its sessions are idle; while they work it is refused (stop it with `force`, then start it again). A server started by hand keeps whatever it runs with: asking it for a mode is refused.
+- `[hub].permission_mode = ""` gives these projects `[defaults].permission_mode`. `rouseabout open` always uses `[defaults]` for a project it starts, and keeps the mode of one already started.
+- The mode survives a service restart with the project (`open.json`). Your Claude Code's own settings can still forbid a mode (for example `permissions.disableBypassPermissionsMode`).
 
 The hub always runs: no tool stops it or rouseabout, and its instructions tell it so. It stops the server of a project only when asked (a started project closes by itself once idle), and says whose server it means.
 

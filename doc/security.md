@@ -31,7 +31,8 @@ The same four tools over stdio, for the MCP clients you run on the machine. Deta
 ## Projects' servers
 
 - Leaving `permission_mode` empty keeps whatever your Claude Code settings say, exactly as if you had typed `claude rc` yourself. Approval prompts appear in the Claude app.
-- `bypassPermissions` is refused unless `allow_bypass = true`, and `doctor` reports it. The same goes for `extra_args`: without `allow_bypass`, they may only hold flags that cannot change permissions or what sessions load, so `--permission-mode` or `--settings` there cannot skip the checks made on the matching keys.
+- Projects started through the MCP tools (the hub, `rouseabout mcp`) run in `[hub].permission_mode` unless the person asks for another mode: `bypassPermissions` by default, full access without prompts, as the person who drives them from the phone would grant. Whoever can talk to the hub (your Claude account) or run `rouseabout mcp` (your user) can choose any mode. Set `[hub].permission_mode` to another mode, or to `""` for `[defaults]`, to keep prompts; `doctor` shows the mode in use.
+- In `[defaults]`, `bypassPermissions` is refused unless `allow_bypass = true`, and `doctor` reports it. The same goes for `extra_args`: without `allow_bypass`, they may only hold flags that cannot change permissions or what sessions load, so `--permission-mode` or `--settings` there cannot skip the checks made on the matching keys.
 - `settings` files are passed with `--settings`: keep them outside the projects (sessions could edit them) and not writable by other users; `doctor` checks both.
 - `env` values reach the server and every session, which can read them: keep secrets out of it. `config show`, the `--json` outputs and the state file show the variable names only.
 - `trust` never writes `~/.claude.json`: it runs `claude` in a terminal, where you accept the prompt yourself.

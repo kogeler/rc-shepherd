@@ -7,11 +7,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
-from rouseabout.config import private_dir
+from rouseabout.config import PERMISSION_MODES, private_dir
 from rouseabout.discovery import Candidate, labels
 
-__all__ = ["ResolveError", "labels", "load_open", "match", "open_file", "resolve", "save_open"]
+__all__ = ["ResolveError", "labels", "load_modes", "load_open", "match", "open_file", "resolve", "save_open"]
 
 
 class ResolveError(ValueError):
@@ -23,8 +24,7 @@ def open_file(state_file: Path) -> Path:
     return state_file.parent / "open.json"
 
 
-def load_open(path: Path) -> dict[Path, float]:
-    """Opened projects and the wall time each was opened or last refreshed; {} when missing or broken."""
+def _entries(path: Path) -> dict[Path, Any]:
     if not private_dir(path.parent):
         return {}
     try:
@@ -33,17 +33,37 @@ def load_open(path: Path) -> dict[Path, float]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {Path(k): float(v) for k, v in data.items()
-            if Path(k).is_absolute() and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {Path(k): v for k, v in data.items() if Path(k).is_absolute()}
 
 
-def save_open(path: Path, entries: dict[Path, float]) -> None:
+def _time(value: Any) -> float | None:
+    """An entry's time: a number, or {"at": number, "mode": ...} for a project given a mode."""
+    if isinstance(value, dict):
+        value = value.get("at")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def load_open(path: Path) -> dict[Path, float]:
+    """Opened projects and the wall time each was opened or last refreshed; {} when missing or broken."""
+    times = {k: _time(v) for k, v in _entries(path).items()}
+    return {k: t for k, t in times.items() if t is not None}
+
+
+def load_modes(path: Path) -> dict[Path, str]:
+    """The permission mode each opened project was given (the others follow [defaults])."""
+    return {k: v["mode"] for k, v in _entries(path).items()
+            if _time(v) is not None and isinstance(v, dict) and v.get("mode") in PERMISSION_MODES}
+
+
+def save_open(path: Path, entries: dict[Path, float], modes: dict[Path, str] | None = None) -> None:
+    modes = modes or {}
     private_dir(path.parent, create=True)
     tmp = path.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    data = {str(k): {"at": v, "mode": modes[k]} if k in modes else v for k, v in sorted(entries.items())}
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({str(k): v for k, v in sorted(entries.items())}, f, indent=2)
+        json.dump(data, f, indent=2)
     tmp.replace(path)
 
 
